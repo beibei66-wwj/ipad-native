@@ -45,6 +45,7 @@ struct GamepadOverlayView: View {
                 }
 
                 Spacer()
+                    .allowsHitTesting(false)
 
                 Button {
                     model.setGamepadVisible(false)
@@ -65,10 +66,12 @@ struct GamepadOverlayView: View {
             .padding(.top, 10)
 
             Spacer()
+                .allowsHitTesting(false)
 
             HStack(alignment: .bottom) {
                 GamepadJoystickView(model: model, radius: 78)
                 Spacer()
+                    .allowsHitTesting(false)
                 GamepadActionPadView(model: model)
             }
             .padding(.horizontal, 28)
@@ -96,6 +99,7 @@ private struct GamepadJoystickView: View {
                     Circle()
                         .stroke(Color.white.opacity(0.28), lineWidth: 2)
                 )
+                .allowsHitTesting(false)
 
             Circle()
                 .fill(Color.white.opacity(0.20))
@@ -105,63 +109,134 @@ private struct GamepadJoystickView: View {
                 )
                 .frame(width: knobRadius * 2, height: knobRadius * 2)
                 .offset(knobOffset)
+                .allowsHitTesting(false)
 
             Text("WASD")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.55))
                 .offset(y: radius - 15)
+                .allowsHitTesting(false)
+
+            // UIKit touch capture: only the circular joystick area intercepts
+            // touches; the square corners pass through to GestureCaptureView.
+            GamepadJoystickCaptureView(
+                isEnabled: model.canSendInput,
+                maxTravel: travelRadius,
+                onMove: { offset in
+                    knobOffset = offset
+                    model.gamepadJoystick(
+                        dx: offset.width / travelRadius,
+                        dy: offset.height / travelRadius
+                    )
+                },
+                onEnd: {
+                    knobOffset = .zero
+                    model.gamepadJoystickEnded()
+                }
+            )
+            .frame(width: radius * 2, height: radius * 2)
         }
         .frame(width: radius * 2, height: radius * 2)
-        .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                .onChanged { value in
-                    updateJoystick(location: value.location)
-                }
-                .onEnded { _ in
-                    endJoystick()
-                }
-        )
         .opacity(model.canSendInput ? 0.88 : 0.42)
-        .allowsHitTesting(model.canSendInput)
         .onChange(of: model.canSendInput) { _, enabled in
             if !enabled {
-                endJoystick()
+                knobOffset = .zero
+                model.gamepadJoystickEnded()
             }
         }
         .onDisappear {
-            endJoystick()
+            knobOffset = .zero
+            model.gamepadJoystickEnded()
+        }
+    }
+}
+
+private struct GamepadJoystickCaptureView: UIViewRepresentable {
+    let isEnabled: Bool
+    let maxTravel: CGFloat
+    let onMove: (CGSize) -> Void
+    let onEnd: () -> Void
+
+    func makeUIView(context: Context) -> GamepadJoystickUIView {
+        let view = GamepadJoystickUIView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isMultipleTouchEnabled = false
+        view.isUserInteractionEnabled = isEnabled
+        view.maxTravel = maxTravel
+        view.onMove = onMove
+        view.onEnd = onEnd
+        return view
+    }
+
+    func updateUIView(_ uiView: GamepadJoystickUIView, context: Context) {
+        uiView.maxTravel = maxTravel
+        uiView.onMove = onMove
+        uiView.onEnd = onEnd
+        uiView.isUserInteractionEnabled = isEnabled
+    }
+}
+
+private final class GamepadJoystickUIView: UIView {
+    var maxTravel: CGFloat = 50
+    var onMove: ((CGSize) -> Void)?
+    var onEnd: (() -> Void)?
+
+    private var activeTouch: UITouch?
+
+    /// Restrict hit testing to the round joystick, not its bounding square.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = point.x - bounds.midX
+        let dy = point.y - bounds.midY
+        let radius = min(bounds.width, bounds.height) / 2
+        return dx * dx + dy * dy <= radius * radius
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard activeTouch == nil, let touch = touches.first else { return }
+        activeTouch = touch
+        report(touch)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        report(touch)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        endTouch()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        endTouch()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            endTouch()
         }
     }
 
-    private func updateJoystick(location: CGPoint) {
-        guard model.canSendInput else {
-            endJoystick()
-            return
-        }
-        var dx = location.x - radius
-        var dy = location.y - radius
+    private func report(_ touch: UITouch) {
+        let location = touch.location(in: self)
+        var dx = location.x - bounds.midX
+        var dy = location.y - bounds.midY
         let distance = (dx * dx + dy * dy).squareRoot()
-        guard distance > 0.001 else {
-            knobOffset = .zero
-            model.gamepadJoystick(dx: 0, dy: 0)
-            return
-        }
-        if distance > travelRadius {
-            let scale = travelRadius / distance
+        if distance > 0.001, distance > maxTravel {
+            let scale = maxTravel / distance
             dx *= scale
             dy *= scale
         }
-        knobOffset = CGSize(width: dx, height: dy)
-        model.gamepadJoystick(
-            dx: dx / travelRadius,
-            dy: dy / travelRadius
-        )
+        onMove?(CGSize(width: dx, height: dy))
     }
 
-    private func endJoystick() {
-        knobOffset = .zero
-        model.gamepadJoystickEnded()
+    private func endTouch() {
+        guard activeTouch != nil else { return }
+        activeTouch = nil
+        onEnd?()
     }
 }
 
@@ -199,10 +274,12 @@ private struct GamepadHoldButton: View {
                     Circle()
                         .stroke(Color.white.opacity(0.40), lineWidth: 1.5)
                 )
+                .allowsHitTesting(false)
 
             Text(title)
                 .font(.system(size: 22, weight: .bold, design: .rounded))
                 .foregroundStyle(.white.opacity(0.94))
+                .allowsHitTesting(false)
 
             GamepadTouchCaptureView(
                 isEnabled: model.canSendInput,
@@ -245,6 +322,15 @@ private final class GamepadTouchUIView: UIView {
     var onDown: (() -> Void)?
     var onUp: (() -> Void)?
     private var activeTouches = Set<UITouch>()
+
+    /// Only the round button area intercepts touches; its square corners pass
+    /// through to the gesture layer below.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = point.x - bounds.midX
+        let dy = point.y - bounds.midY
+        let radius = min(bounds.width, bounds.height) / 2
+        return dx * dx + dy * dy <= radius * radius
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches where !activeTouches.contains(touch) {

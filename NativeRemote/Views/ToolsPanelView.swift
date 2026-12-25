@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ToolsPanelView: View {
     @ObservedObject var model: RemoteSessionModel
+    let onOpenKeyboard: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var showPauseConfirmation = false
 
@@ -20,10 +21,14 @@ struct ToolsPanelView: View {
                 }
 
                 Section("键盘与文件") {
-                    NavigationLink {
-                        KeyboardPanelContent(model: model)
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            onOpenKeyboard()
+                        }
                     } label: {
                         Label("键盘与快捷键", systemImage: "keyboard")
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
                     NavigationLink {

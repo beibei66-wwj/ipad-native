@@ -2,9 +2,11 @@ import SwiftUI
 
 struct RemoteRootView: View {
     @ObservedObject var model: RemoteSessionModel
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var isSettingsPresented = false
     @State private var isKeyboardPresented = false
+    @State private var isTextInputPresented = false
     @State private var isToolsPresented = false
     @State private var didCheckInitialConfiguration = false
 
@@ -48,6 +50,26 @@ struct RemoteRootView: View {
 
             pauseBannerOverlay
             toastOverlay
+
+            if isKeyboardPresented {
+                Color.black.opacity(0.26)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        isKeyboardPresented = false
+                    }
+
+                VStack {
+                    Spacer()
+                    ComputerKeyboardView(
+                        model: model,
+                        onClose: { isKeyboardPresented = false },
+                        onOpenTextInput: {
+                            isKeyboardPresented = false
+                            isTextInputPresented = true
+                        }
+                    )
+                }
+            }
         }
         .background(Color.black)
         .statusBarHidden(true)
@@ -67,10 +89,29 @@ struct RemoteRootView: View {
                 .interactiveDismissDisabled(!model.isConfigured)
         }
         .sheet(isPresented: $isToolsPresented) {
-            ToolsPanelView(model: model)
+            ToolsPanelView(model: model, onOpenKeyboard: {
+                isKeyboardPresented = true
+            })
         }
-        .sheet(isPresented: $isKeyboardPresented) {
-            KeyboardPanelView(model: model)
+        .sheet(isPresented: $isTextInputPresented) {
+            TextInputSheet(model: model)
+        }
+        .onChange(of: isToolsPresented) { _, presented in
+            if presented { isKeyboardPresented = false }
+        }
+        .onChange(of: isSettingsPresented) { _, presented in
+            if presented { isKeyboardPresented = false }
+        }
+        .onChange(of: isTextInputPresented) { _, presented in
+            if presented { isKeyboardPresented = false }
+        }
+        .onChange(of: model.canSendInput) { _, canSend in
+            if !canSend { isKeyboardPresented = false }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                isKeyboardPresented = false
+            }
         }
     }
 
@@ -79,7 +120,6 @@ struct RemoteRootView: View {
             && !isSettingsPresented
             && !isToolsPresented
             && !isKeyboardPresented
-            && !model.isGamepadVisible
     }
 
     @ViewBuilder
@@ -265,7 +305,7 @@ struct RemoteRootView: View {
     private var bottomBarOverlay: some View {
         VStack {
             Spacer()
-            if model.isStreaming {
+            if model.isStreaming && !isKeyboardPresented {
                 RemoteBottomBar(model: model)
                     .padding(.bottom, 10)
             }

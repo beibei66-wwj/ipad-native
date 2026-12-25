@@ -7,11 +7,11 @@ Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=max` 返回
 
 > **验证状态（如实说明）**
 >
-> **v1.0.0** 已由主会话通过 Codemagic 的 macOS `xcodebuild` 成功编译（据主会话
-> 反馈“一次就编过了”）。当前 **v1.1.0 第二版新增代码尚未在 Mac/Xcode 上实际编译**：
+> **v1.0.0、v1.1.0** 已由主会话在 Codemagic 编译并在 iPad 上使用（据主会话反馈）。
+> 当前 **v1.1.1（键盘重做 + 连发 + 手柄透传）新增代码尚未在 Mac/Xcode 上实际编译**：
 > 本机仍是 Windows，没有 Swift/Xcode。已做静态检查：`project.yml` YAML、`Info.plist`
 > XML/plist、全部 `.swift` 的 tree-sitter 语法解析（0 个 syntax error），以及协议
-> 核对。**v1.1.0 第一次编译请按下面“最可能编译不过的点”和末尾的 v1.1 风险清单
+> 核对。**v1.1.1 第一次编译请按下面“最可能编译不过的点”和末尾的 v1.1 风险清单
 > 看日志**，并回到本文档更新验证状态。
 
 没有 Mac 的 GitHub Actions 构建、下载 unsigned IPA、Windows Sideloadly 签名安装
@@ -97,6 +97,50 @@ v1.0 的视频链路（`H264StreamClient`/`H264VideoPipeline`）、固定 `q=max
   - 关闭手柄、关闭「显示手柄按钮」、打开的控制/设置 sheet 使输入失效、视频断线/
     重连、暂停、进后台都会调用 `releaseAllGamepadKeys()`，对每个仍按住的键发一次
     `key-up` 并清计数；`InputQueue.releaseNow()` 的 `release` 作为额外兜底。
+
+### v1.1.1 / build 3（键盘重做 + 手柄透传）
+
+- **PC 式全键盘**：右上 `键盘` 按钮或 工具 →「键盘与快捷键」会弹出**贴底、全宽、
+  半透明深色、可收起**的 `ComputerKeyboardView`（不再是 sheet，不再有旧
+  TextEditor「发送」按钮）。布局按屏幕实际宽度用 `GeometryReader` 计算每行键宽：
+  数字行 `Esc 1 2 3 4 5 6 7 8 9 0 - = ⌫`；QWERTY 行 `Tab Q…P [ ] \`；主行
+  `Caps A…L ; ' Enter`；Shift 行 `Shift Z…M , . / Shift`；底行 `Ctrl Win Alt 空格
+  Alt Ctrl ← ↑ ↓ →`，header 另有 `Del`。每行/键宽在横屏/竖屏都自动铺满。
+- **每键瞬发**：`KeyboardKeyUIView`（UIView）在 `touchesBegan` 立即发送
+  `{type:"key",key:...,modifiers:[...]}`，不等抬手。Shift/Ctrl/Alt/Win 是
+  本地 sticky：高亮表示选中，下一次非修饰键发送时带上的 ordered modifiers 为
+  `["ctrl","alt","shift","win"]` 中的选中项，发送后自动清空；再点一次可取消。
+  修饰键自身不发 `key`，不连发。
+- **真正的长按连发（v1.1.1 硬要求）**：任意非修饰键（字符/数字/符号、Esc、Tab、
+  Caps、Enter、Backspace、Del、Space、方向键）按下即发一次；持续按住 **0.40 s**
+  后每 **35 ms**（约 28.6 次/秒，低于服务端 80/s）重复发同一个
+  `{type:"key",key,modifiers}`，直到抬手。**sticky 组合在按住期间保持不变**
+  （例如先选 Shift 再长按 A，会持续发 Shift+A）；抬手立即 invalidate 该键的
+  Timer。手柄打开控件、切到文字输入/工具/设置 sheet、收起键盘、App 后台、
+  `model.canSendInput == false`（断线/暂停）时键盘 overlay 被移除，UIView
+  `willMove(toWindow:nil)` 再次兜底取消所有重复定时器。快捷键胶囊是普通 Button，
+  一次点击一次发送，**不连发**、不读取 sticky 状态。
+- **快捷键**：旧 12 个组合键仍保留一横行可横滑的胶囊（复制/粘贴/剪切/撤销/全选/
+  查找/Alt+Tab/Win+D/Win+E/Ctrl+Shift+Esc/Win+L/Win+R），点击立即发送。
+- **文字输入直接流式**：键盘 header 的「文字输入」打开 `TextInputSheet`，里面是
+  自动聚焦的 `UITextField`（`StreamingTextFieldView`）。`editingChanged` 里先判断
+  `field.markedTextRange == nil` 才处理；拼音/候选组合期间完全忽略，不发送。
+  提交后只把新增的已提交文本（与上次已发送文本的公共前缀之后的 suffix）作为
+  `{type:"text",text:"..."}` 直接发送；若用 iOS 键盘删掉已提交文字，会按删除的
+  Character 数量向 PC 发 `Backspace` key。TextField 的 Return 发送 `Enter` 键
+  （不弹自定义「发送」按钮），并保持焦点可继续输入。禁用了 autocorrection/
+  smart quotes/dashes/insert-delete，减少 iOS 自动改写导致的错位。
+- **手柄透传**：`RemoteRootView.gestureInputEnabled` 不再因 `isGamepadVisible`
+  关闭；手柄打开时顶部/底部工具条仍隐藏，但 `GestureCaptureView` 一直可接收
+  触摸。`GamepadOverlayView` 不再用全屏背景/内容形状接收触摸：只有实际摇杆、A/B/X/Y
+  圆键、顶部小键和「收起」拦截。摇杆从 SwiftUI DragGesture 改为 UIKit
+  `GamepadJoystickUIView`（`touchesBegan/Moved/Ended`）；圆形 `point(inside:)`
+  只接受圆内点，方形四角透明穿透；圆键同样在 `GamepadTouchUIView.point(inside:)`
+  限定圆形并把装饰 Circle/Text 标 `.allowsHitTesting(false)`。一根手指按住摇杆时，
+  另一根手指仍由下层 `GestureCaptureView` 按当前模式处理点击/拖动/滚动/长按；
+  GestureCaptureView 自己的双指 pinch/pan 仍独立可用。
+
+版本号：`MARKETING_VERSION = 1.1.1`、`CURRENT_PROJECT_VERSION = 3`。
 
 ---
 
@@ -456,38 +500,41 @@ URLSessionDataDelegate (串行 queue)
 - 用 Python 逐行镜像 `AnnexBParser` 与 5 字节头拆包状态机，测试 3/4 字节起始码、
   AUD 尾部零与 60 种任意切包位置（**只是算法镜像测试，不是 Swift 运行结果**）。
 
-**v1.0.0 已通过 Codemagic macOS xcodebuild（据主会话反馈）**；**v1.1.0 尚未**
-执行 `xcodegen generate`、`xcodebuild build`、链接、代码签名、真机启动或任何新功能
-实测（AudioToolbox 播放、文件接口、手柄按键、手势模式、缩放坐标、Wi‑Fi 回退都不
-是已验证行为）。
+**v1.0.0 与 v1.1.0 已通过 Codemagic macOS xcodebuild 并上 iPad 使用（据主会话反馈）**；
+**v1.1.1 尚未**执行 `xcodegen generate`、`xcodebuild build`、链接、代码签名或真机
+实测（全键盘直发/连发、sticky 修饰、UITextField IME 流式、手柄透传都还没有在真机
+验证）。
 
 如有 Mac 或第一次跑 GitHub Actions，请先完成真实编译，把错误/警告和真机结果补充到
 本节；如果编译器提示与上面的“最可能编译不过”一致，改完请保留一条变更记录。
 
-### v1.1.0 最可能需要 Xcode 修的点（未编译）
+### v1.1.1 最可能需要 Xcode 修的点（未编译）
 
-1. **AVAudioEngine / AVAudioSession API 细节**：`SystemAudioStreamer.swift` 的
-   `AVAudioPCMBuffer.floatChannelData` 写入、`player.scheduleBuffer(..., options: [])`、
-   `AVAudioSession.setCategory(.playback, mode: .default, options: [])` /
-   `setActive(false, options: .notifyOthersOnDeactivation)` 的参数类型/可用性。若报错，
-   优先按 SDK 签名补/改标签，不改声学逻辑。
-2. **SwiftUI 视图构建器类型推断**：v1.1 新增大量 `@ViewBuilder`/`ForEach`/`Binding(get:set:)`/
-   嵌套 `NavigationLink`/`Label` 动态 String；常见错误是 “unable to type-check this
-   expression in reasonable time” 或 Label/Toggle 初始化重载。按提示把三元字符串抽成
-   `let`/computed String、把大 body 拆成小 View 即可，不要改功能语义。
-3. **UIGestureRecognizerDelegate 与 `@objc` 动作**：`RemoteGestureView` 的
-   `@objc handlePinch/handleTwoFingerPan`、`shouldRecognizeSimultaneouslyWith` 签名、
-   `UIPanGestureRecognizer.maximumNumberOfTouches`/`translation`、`RunLoop.main.add(timer,
-   forMode: .common)` 的 Swift 名称。若 selector 找不到，把方法改成 internal `@objc`。
-4. **`FileBrowserView` 的 `.fileImporter` 结果类型**：代码显式用了
-   `allowsMultipleSelection:false`，闭包按 `Result<[URL], Error>` 解包；若当前 SDK 的
-   重载选到 `Result<URL,Error>`，把 `.success(let urls)` 改成 `.success(let url)`。
-   `ShareSheetView` 的 `UIActivityViewController`/`.sheet(item:)` 与 `UniformTypeIdentifiers`
-   引入也需要确认。
-5. **模型/视图新属性初始化与访问级别**：`RemoteSessionModel` 的 `@Published`
-   多个无默认值字段都在 `init` 赋值，`isAwaitingVideoOrStreaming` 是 computed var；
-   `ShareItem`/`GamepadTapKey` 等 file-private 类型配 `@State`/`ForEach` 的
-   `Identifiable` 约束。若报 “private type cannot be used in a property” 或
-   “cannot find in scope”，相应提升为 `internal`/补 `id`。文件接口已按
-   `pc-file-server/README.md` 对齐（空根路径、`/` 分隔、上传 Content-Length 与
-   实际保存名）。
+1. **`KeyboardPanelView.swift` 新增 UIKit 类与闭包/状态**：`KeyboardKeyUIView` 的
+   `Timer` 闭包、`makeRepeat` 返回可选 closure、`makeRepeat: { self.makeRepeatAction(for:) }`
+   对 View struct + @State 的捕获；`KeyboardKeyCap` 内 `isPressed` 状态写入。
+   若 Swift 6 并发或 capture 报错，改成 `@StateObject` 控制器/给闭包加 `@MainActor`，
+   不要改变“touchesBegan 即发、0.40s/35ms 连发”的时序。
+2. **`UITextField` / `UITextFieldDelegate` 的 selector 与 IME 字段**：
+   `#selector(Coordinator.editingChanged(_:))`、`markedTextRange`、`smartQuotesType`/
+   `smartDashesType`/`smartInsertDeleteType`/`returnKeyType`、`attributedPlaceholder`。
+   若 selector 报找不到，把 Coordinator 方法标 `@objc`（已是）并检查 nested type 名。
+3. **`KeyboardPanelView` 的 GeometryReader/Lazy 布局与 SwiftUI 类型推断**：
+   `ForEach(keyboardRows)` + `GeometryReader` + 动态权重 `frame(width:)`；行内闭包
+   较多。若 “unable to type-check”，把 `keyboardRow`/`keyCap` 拆成独立 View。
+4. **手柄透传的 `point(inside:with:)` 与 UIKit/SwiftUI 混合**：
+   `GamepadJoystickUIView`/`GamepadTouchUIView` 重写 `point(inside:with:)`，
+   装饰层 `.allowsHitTesting(false)`；`RemoteRootView` 移除 `!isGamepadVisible` 条件。
+   若触摸仍被遮挡，先确认 `GamepadOverlayView` 的 `VStack` 没有全屏 background、
+   `.contentShape` 或 `Color.clear` 拦截，并把 `.allowsHitTesting(false)` 明确加在
+   Spacer/容器之外的装饰元素上（不要加在有可交互子视图的父容器上）。
+5. **`TextInputSheet` 的 sheet 与键盘 overlay 状态联动**：根视图新增
+   `isTextInputPresented` 第 4 个 `.sheet`、多个 `.onChange(of:)` 关闭 overlay。
+   若 sheet 弹出冲突/不弹出，改为单一 enum `.sheet(item:)` 管理；
+   `StreamingTextFieldView` 的 `Coordinator` 合成类型若报错，提到文件作用域。
+
+### 仍保留的 v1.1.0 风险
+
+AVAudioEngine/AVAudioSession 参数类型、`.fileImporter` 的 `[URL]` 结果重载、
+`UIActivityViewController` 分享、`@Published` 初始化/访问级别等 v1.1.0 风险仍在；
+本次没有改动相关声学/文件逻辑，只补了上传 Content-Length/实际保存名。
