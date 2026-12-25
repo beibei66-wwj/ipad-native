@@ -18,6 +18,8 @@ final class InputQueue {
     var onError: ((String) -> Void)?
     /// Invoked on the main queue for HTTP 401.
     var onUnauthorized: ((String) -> Void)?
+    /// Invoked on the main queue when the PC reports (or we trigger) an input pause.
+    var onPaused: ((String) -> Void)?
 
     private struct Action {
         enum Kind: String {
@@ -26,6 +28,13 @@ final class InputQueue {
             case move
             case up
             case release
+            case double
+            case scroll
+            case key
+            case keyDown = "key-down"
+            case keyUp = "key-up"
+            case text
+            case emergencyStop = "emergency-stop"
         }
         let kind: Kind
         let body: Data
@@ -80,9 +89,22 @@ final class InputQueue {
         }
     }
 
-    func tap(x: Double, y: Double) {
+    func tap(x: Double, y: Double, button: String = "left") {
         queue.async { [weak self] in
-            self?.enqueueLocked(kind: .tap, x: x, y: y)
+            self?.enqueueLocked(kind: .tap, x: x, y: y, button: button)
+        }
+    }
+
+    /// Right-click is represented by the server's `tap` action with button=right.
+    func rightClick(x: Double, y: Double) {
+        queue.async { [weak self] in
+            self?.enqueueLocked(kind: .tap, x: x, y: y, button: "right")
+        }
+    }
+
+    func doubleClick(x: Double, y: Double) {
+        queue.async { [weak self] in
+            self?.enqueueLocked(kind: .double, x: x, y: y, button: "left")
         }
     }
 
@@ -101,6 +123,13 @@ final class InputQueue {
         }
     }
 
+    /// Trackpad hover: an absolute mouse move at the client-tracked cursor.
+    func hoverMove(x: Double, y: Double) {
+        queue.async { [weak self] in
+            self?.enqueueLocked(kind: .move, x: x, y: y, button: nil)
+        }
+    }
+
     /// Sends the final point as a `move`, then `up`, matching the web client.
     func endDrag(x: Double, y: Double) {
         queue.async { [weak self] in
@@ -110,16 +139,111 @@ final class InputQueue {
         }
     }
 
-    /// Best-effort safety release: drops all queued gestures and asks the PC to
-    /// release the mouse. `/api/input` handles `release` before pause/rate checks.
+    /// Scroll wheel at the current finger location. Server clamps to ±30 as well.
+    func scroll(x: Double, y: Double, delta: Int) {
+        let clampedDelta = min(30, max(-30, delta))
+        guard clampedDelta != 0 else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard let action = self.makeAction(
+                kind: .scroll,
+                x: x,
+                y: y,
+                button: nil,
+                delta: clampedDelta
+            ) else { return }
+            self.appendActionLocked(action)
+        }
+    }
+
+    /// Sends one VK-named key with optional lowercase modifiers.
+    func sendKey(_ key: String, modifiers: [String] = []) {
+        let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedKey.isEmpty else { return }
+        let allowed: Set<String> = ["ctrl", "alt", "shift", "win"]
+        var seen = Set<String>()
+        let normalizedModifiers = modifiers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { allowed.contains($0) && seen.insert($0).inserted }
+
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard let action = self.makeAction(
+                kind: .key,
+                key: normalizedKey,
+                modifiers: normalizedModifiers
+            ) else { return }
+            self.appendActionLocked(action)
+        }
+    }
+
+    /// Press-and-hold key used by the virtual gamepad.
+    func keyDown(_ key: String) {
+        let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedKey.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard let action = self.makeAction(kind: .keyDown, key: normalizedKey) else { return }
+            self.appendActionLocked(action)
+        }
+    }
+
+    func keyUp(_ key: String) {
+        let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedKey.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard let action = self.makeAction(kind: .keyUp, key: normalizedKey) else { return }
+            self.appendActionLocked(action)
+        }
+    }
+
+    /// Sends `{"type":"text","text":...}` (newlines/Unicode preserved by JSONSerialization).
+    func sendText(_ text: String) {
+        guard !text.isEmpty else { return }
+        guard text.utf16.count <= 2000 else {
+            queue.async { [weak self] in
+                self?.reportErrorLocked("文本太长：电脑端一次最多接受 2000 个 UTF-16 字符。")
+            }
+            return
+        }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard let action = self.makeAction(kind: .text, text: text) else { return }
+            self.appendActionLocked(action)
+        }
+    }
+
+    /// Safety stop. Unlike gestures this drops queued work and orphans the
+    /// currently in-flight request so it is sent immediately on its own.
+    func emergencyStop() {
+        queue.async { [weak self] in
+            guard let self = self, self.endpoint != nil else { return }
+            self.generation &+= 1
+            self.pending.removeAll()
+            self.inFlight = false
+            self.nextMoveAllowedAt = 0
+            self.wakeScheduled = false
+            guard let action = self.makeAction(kind: .emergencyStop) else { return }
+            self.pending.append(action)
+            self.sendNextIfNeededLocked()
+        }
+    }
+
+    /// Best-effort safety release: drops all queued gestures, orphans any
+    /// in-flight input request, and asks the PC to release every held button/key
+    /// immediately. `/api/input` handles `release` before pause/rate checks.
     func releaseNow() {
         queue.async { [weak self] in
             guard let self = self, self.endpoint != nil else { return }
+            self.generation &+= 1
             self.pending.removeAll()
+            self.inFlight = false
+            self.nextMoveAllowedAt = 0
+            self.wakeScheduled = false
             if let action = self.makeAction(kind: .release) {
                 self.pending.append(action)
             }
-            self.nextMoveAllowedAt = 0
             self.sendNextIfNeededLocked()
         }
     }
@@ -131,14 +255,35 @@ final class InputQueue {
         return min(1.0, max(0.0, value))
     }
 
-    private func makeAction(kind: Action.Kind, x: Double? = nil, y: Double? = nil) -> Action? {
+    private func makeAction(
+        kind: Action.Kind,
+        x: Double? = nil,
+        y: Double? = nil,
+        button: String? = nil,
+        delta: Int? = nil,
+        key: String? = nil,
+        modifiers: [String]? = nil,
+        text: String? = nil
+    ) -> Action? {
         var payload: [String: Any] = ["type": kind.rawValue]
         if let x = x, let y = y {
             payload["x"] = clamp(x)
             payload["y"] = clamp(y)
-            // move/up ignore button on the server, but the web client sends it
-            // on every gesture request; keep the same shape for compatibility.
-            payload["button"] = "left"
+            if let button = button {
+                payload["button"] = button
+            }
+        }
+        if let delta = delta {
+            payload["delta"] = delta
+        }
+        if let key = key {
+            payload["key"] = key
+            if kind == .key {
+                payload["modifiers"] = modifiers ?? []
+            }
+        }
+        if let text = text {
+            payload["text"] = text
         }
         guard JSONSerialization.isValidJSONObject(payload),
               let body = try? JSONSerialization.data(withJSONObject: payload, options: [])
@@ -146,10 +291,18 @@ final class InputQueue {
         return Action(kind: kind, body: body)
     }
 
-    private func enqueueLocked(kind: Action.Kind, x: Double? = nil, y: Double? = nil) {
-        guard endpoint != nil, let action = makeAction(kind: kind, x: x, y: y) else { return }
+    private func enqueueLocked(
+        kind: Action.Kind,
+        x: Double? = nil,
+        y: Double? = nil,
+        button: String? = "left"
+    ) {
+        guard endpoint != nil, let action = makeAction(kind: kind, x: x, y: y, button: button) else { return }
+        appendActionLocked(action)
+    }
 
-        if kind == .move, let last = pending.last, last.kind == .move {
+    private func appendActionLocked(_ action: Action) {
+        if action.kind == .move, let last = pending.last, last.kind == .move {
             // Replace the not-yet-sent move. A move that is already in flight
             // cannot be recalled; this newer point will be sent right after it.
             pending[pending.count - 1] = action
@@ -192,6 +345,7 @@ final class InputQueue {
             self?.queue.async {
                 self?.completeRequestLocked(
                     generation: expectedGeneration,
+                    kind: action.kind,
                     data: data,
                     response: response,
                     error: error
@@ -212,6 +366,7 @@ final class InputQueue {
 
     private func completeRequestLocked(
         generation: UInt64,
+        kind: Action.Kind,
         data: Data?,
         response: URLResponse?,
         error: Error?
@@ -256,7 +411,7 @@ final class InputQueue {
                 pending.append(action)
                 nextMoveAllowedAt = 0
             }
-            reportErrorLocked(message ?? "电脑端已暂停操作，请先在电脑上恢复。")
+            notifyPausedLocked(message ?? "电脑端已暂停操作，请回到电脑上的「掌上遥控」恢复。")
             sendNextIfNeededLocked()
             return
         }
@@ -273,9 +428,19 @@ final class InputQueue {
         if !(200..<300).contains(http.statusCode) || envelope?.ok != true {
             let fallback = data.flatMap { String(data: $0.prefix(512), encoding: .utf8) }
             reportErrorLocked(message ?? fallback ?? "触控操作失败（HTTP \(http.statusCode)）。")
+        } else if kind == .emergencyStop {
+            pending.removeAll()
+            nextMoveAllowedAt = 0
+            notifyPausedLocked("已暂停电脑端输入；请回到电脑上的「掌上遥控」恢复。")
         }
 
         sendNextIfNeededLocked()
+    }
+
+    private func notifyPausedLocked(_ message: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onPaused?(message)
+        }
     }
 
     private func reportErrorLocked(_ message: String) {

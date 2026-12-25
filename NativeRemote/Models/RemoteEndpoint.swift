@@ -3,6 +3,7 @@ import Foundation
 /// Connection settings as displayed in the settings sheet.
 struct RemoteSettings {
     static let defaultServer = "http://192.168.137.1:8791"
+    static let defaultFallbackServer = "http://192.168.1.108:8791"
 
     var server: String
     var pairToken: String
@@ -105,5 +106,7 @@ struct RemoteEndpoint: Equatable {
 
 enum RemoteSettingsKeys {
     static let server = "com.dsh.phonecontrol.native.serverURL"
+    static let fallbackServer = "com.dsh.phonecontrol.native.fallbackServerURL"
     static let pairToken = "com.dsh.phonecontrol.native.pairToken"
+    static let gamepadAvailable = "com.dsh.phonecontrol.native.gamepadAvailable"
 }

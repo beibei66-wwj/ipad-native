@@ -4,6 +4,8 @@ struct RemoteRootView: View {
     @ObservedObject var model: RemoteSessionModel
 
     @State private var isSettingsPresented = false
+    @State private var isKeyboardPresented = false
+    @State private var isToolsPresented = false
     @State private var didCheckInitialConfiguration = false
 
     var body: some View {
@@ -14,17 +16,37 @@ struct RemoteRootView: View {
             VideoSurfaceView(displayLayer: model.pipeline.displayLayer)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
+                .scaleEffect(model.zoomScale, anchor: .center)
+                .offset(x: model.panOffset.width, y: model.panOffset.height)
 
             GestureCaptureView(
                 videoSize: model.videoSize,
                 input: model.inputQueue,
-                isEnabled: model.isStreaming
+                mode: model.gestureMode,
+                isEnabled: gestureInputEnabled,
+                initialCursor: model.serverCursor,
+                zoomScale: model.zoomScale,
+                panOffset: model.panOffset,
+                onViewportChange: { model.updateViewportSize($0) },
+                onZoomChange: { model.setZoom($0) },
+                onPanBy: { model.panBy(dx: $0.width, dy: $0.height) }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
 
+            if model.isGamepadVisible {
+                GamepadOverlayView(model: model)
+            }
+
             statusOverlay
-            controlsOverlay
+            RemoteZoomHUDView(model: model)
+
+            if !model.isGamepadVisible {
+                controlsOverlay
+                bottomBarOverlay
+            }
+
+            pauseBannerOverlay
             toastOverlay
         }
         .background(Color.black)
@@ -44,6 +66,20 @@ struct RemoteRootView: View {
             SettingsView(model: model)
                 .interactiveDismissDisabled(!model.isConfigured)
         }
+        .sheet(isPresented: $isToolsPresented) {
+            ToolsPanelView(model: model)
+        }
+        .sheet(isPresented: $isKeyboardPresented) {
+            KeyboardPanelView(model: model)
+        }
+    }
+
+    private var gestureInputEnabled: Bool {
+        model.canSendInput
+            && !isSettingsPresented
+            && !isToolsPresented
+            && !isKeyboardPresented
+            && !model.isGamepadVisible
     }
 
     @ViewBuilder
@@ -140,13 +176,13 @@ struct RemoteRootView: View {
                         Button(action: secondaryAction) {
                             Text(secondaryTitle)
                         }
-                            .buttonStyle(.bordered)
+                        .buttonStyle(.bordered)
                     }
                     if let primaryTitle = primaryTitle, let primaryAction = primaryAction {
                         Button(action: primaryAction) {
                             Text(primaryTitle)
                         }
-                            .buttonStyle(.borderedProminent)
+                        .buttonStyle(.borderedProminent)
                     }
                 }
                 .padding(.top, 4)
@@ -164,32 +200,84 @@ struct RemoteRootView: View {
         )
         .shadow(color: .black.opacity(0.35), radius: 24, x: 0, y: 12)
         .padding(.horizontal, 24)
+        .padding(.bottom, model.isGamepadVisible ? 50 : 0)
     }
 
     private var controlsOverlay: some View {
         VStack {
-            HStack {
+            HStack(alignment: .top) {
+                RemoteRouteBadge(model: model)
                 Spacer()
-                Button {
-                    isSettingsPresented = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 46, height: 46)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(
-                            Circle()
-                                .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                        )
+                HStack(spacing: 10) {
+                    roundToolbarButton(
+                        systemImage: "keyboard",
+                        label: "键盘",
+                        disabled: !model.canSendInput
+                    ) {
+                        isKeyboardPresented = true
+                    }
+
+                    roundToolbarButton(
+                        systemImage: "ellipsis.circle.fill",
+                        label: "工具",
+                        disabled: !model.isConfigured
+                    ) {
+                        isToolsPresented = true
+                    }
+
+                    roundToolbarButton(
+                        systemImage: "gearshape.fill",
+                        label: "连接设置"
+                    ) {
+                        isSettingsPresented = true
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("连接设置")
             }
             Spacer()
         }
         .padding(.top, 8)
-        .padding(.trailing, 16)
+        .padding(.horizontal, 16)
+    }
+
+    private func roundToolbarButton(
+        systemImage: String,
+        label: String,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 46, height: 46)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1.0)
+        .accessibilityLabel(label)
+    }
+
+    private var bottomBarOverlay: some View {
+        VStack {
+            Spacer()
+            if model.isStreaming {
+                RemoteBottomBar(model: model)
+                    .padding(.bottom, 10)
+            }
+        }
+    }
+
+    private var pauseBannerOverlay: some View {
+        VStack {
+            RemotePauseBanner(model: model)
+                .padding(.top, model.isGamepadVisible ? 56 : 60)
+            Spacer()
+        }
     }
 
     @ViewBuilder
@@ -208,9 +296,14 @@ struct RemoteRootView: View {
                         in: RoundedRectangle(cornerRadius: 15, style: .continuous)
                     )
                     .padding(.horizontal, 24)
-                    .padding(.bottom, 26)
+                    .padding(.bottom, toastBottomPadding)
             }
             .allowsHitTesting(false)
         }
+    }
+
+    private var toastBottomPadding: CGFloat {
+        if model.isGamepadVisible { return 26 }
+        return model.isStreaming ? 70 : 26
     }
 }

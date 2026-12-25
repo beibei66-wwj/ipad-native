@@ -7,16 +7,96 @@ Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=max` 返回
 
 > **验证状态（如实说明）**
 >
-> 源码写于一台 **Windows** 电脑上：本机没有 Mac、Xcode、Swift 编译器，也没有
-> GitHub 凭据，所以 **这份工程尚未经过 `xcodegen`/`xcodebuild` 的真实编译，更
-> 没有在 iPad 上跑过**。已经做过的检查只有：`project.yml` YAML 解析、`Info.plist`
-> XML/plist 解析、全部 `.swift` 的 tree-sitter 语法解析（0 个 syntax error），以及
-> 对照电脑端服务端源码和 `PROTOCOL.md` 的协议核对。**第一次编译请按下面
-> “最可能编译不过的点”逐项看日志**，并回到本文档更新验证状态。
+> **v1.0.0** 已由主会话通过 Codemagic 的 macOS `xcodebuild` 成功编译（据主会话
+> 反馈“一次就编过了”）。当前 **v1.1.0 第二版新增代码尚未在 Mac/Xcode 上实际编译**：
+> 本机仍是 Windows，没有 Swift/Xcode。已做静态检查：`project.yml` YAML、`Info.plist`
+> XML/plist、全部 `.swift` 的 tree-sitter 语法解析（0 个 syntax error），以及协议
+> 核对。**v1.1.0 第一次编译请按下面“最可能编译不过的点”和末尾的 v1.1 风险清单
+> 看日志**，并回到本文档更新验证状态。
 
 没有 Mac 的 GitHub Actions 构建、下载 unsigned IPA、Windows Sideloadly 签名安装
 流程写在同目录的 [BUILD-WITHOUT-MAC.md](BUILD-WITHOUT-MAC.md)。电脑端线格式与认证
 的详细核对证据在 [PROTOCOL.md](PROTOCOL.md)。
+
+---
+
+## 0. 第二版 v1.1.0 新增功能（A–K）
+
+v1.0 的视频链路（`H264StreamClient`/`H264VideoPipeline`）、固定 `q=max` 1080p60、
+配对方式和 `NSAllowsArbitraryLoads` 均保持不变；只在其上增加以下功能。
+
+- **A 三种手势模式（默认「滚动」，持久化）**：
+  - `滚动`：单指上下滑 = `scroll`（16 pt 累计一步、`delta` 正=滚轮向上、clamp ±30、
+    x/y 为当前手指归一化坐标）；轻点左键；约 0.52 秒长按后移动=拖拽；长按不动后
+    松开=右键（`tap`+`button:"right"`）；快速双击=`double`。
+  - `拖动`：单指滑直接 `down → move… → up`；轻点/双击同上。
+  - `触控板`：单指在画面任意位置滑动=相对移动鼠标指针（按内容矩形宽高换算为归一化
+    增量，约 1.15 灵敏度；**不是点到哪就跳哪的绝对点击**）；轻点左键、双击 `double`、
+    长按后移动拖拽；起始游标优先用 `/api/status.cursor`（首次轮询值），之后本地
+    持续累加；轻点不改变游标位置。
+  - 底部紧凑胶囊「滚动 | 拖动 | 触控板」切换，当前模式白底高亮。
+  - 用 UIKit `touches` 实现：长按计时器加到 `RunLoop.common`（触摸跟踪模式也会响），
+    坐标按 aspect-fit + 本地 zoom/pan 反算。
+- **B 键盘与文本**：顶部 `键盘` 按钮打开 sheet（工具面板内也可进入）。包含
+  Esc/Tab/Enter/Backspace/Delete/Space/↑↓←→/Home/End/PageUp/PageDown、12 个常用
+  组合（复制/粘贴/剪切/撤销/全选/查找/Alt+Tab/Win+D/Win+E/Ctrl+Shift+Esc/Win+L/
+  Win+R）以及 `TextEditor` 文本输入（支持中文/换行，限制 1000 字符，服务端上限 2000
+  UTF-16 单元）；发送后清空内容。`InputQueue` 新增 `sendKey(_:modifiers:)`、
+  `sendText(_:)`、`keyDown(_:)`、`keyUp(_:)`，仍走同一个串行队列。
+- **C 紧急暂停**：工具 sheet →「紧急暂停操作」→二次确认 → `POST /api/input`
+  `{"type":"emergency-stop"}`。成功或收到 423 都进入暂停态：禁用触屏/手柄、清空
+  待发送输入、显示橙色顶部横幅「输入已暂停 · 请回电脑端『掌上遥控』恢复」。
+  定时 `/api/status` 发现 `paused:false` 后自动恢复输入并提示。
+- **D 管理员输入**：工具 sheet →「请求管理员输入」→ `POST /api/input/elevate`
+  （无 body，带配对 header），显示“等待电脑上点 UAC『是』…”/已启用/错误原因；
+  每 2.5 s 的 `/api/status` 更新 `inputElevated/inputElevating/inputElevationError`，
+  UAC 必须在电脑上点「是」，手机无法操作 UAC 安全桌面。
+- **E 工具栏**：右上保留齿轮「连接设置」，新增 `键盘`、`工具` 两个紧凑圆形按钮；
+  工具 sheet 收纳键盘/文件/音频/手柄/管理员输入/紧急暂停。打开手柄层时顶部按钮和
+  底部手势/缩放条全部隐藏，仅手柄自身有「收起」。
+- **F 版本**：`project.yml` 的 `MARKETING_VERSION` 改为 `1.1.0`，构建号 2。
+- **G USB→Wi‑Fi 自动回退**：设置页新增「Wi‑Fi 备用地址」，默认
+  `http://192.168.1.108:8791`，可编辑并持久化（清空=禁用备用）。主地址超时/断网/
+  EOF 等非 401 失败后立即切到备用并重连，提示“已自动切换到 Wi‑Fi 备用地址”。
+  顶部左侧小胶囊显示当前线路 `USB` / `Wi‑Fi 备用`（绿/橙点）。在备用线路上每 2.5 s
+  用 1.2 s 短超时 `/api/status` 探测主地址，成功即自动切回并提示；401 永不回退。
+- **H 本地缩放/平移**：双指捏合 1–3×（`UIPinchGestureRecognizer`），底部有
+  「适应 / 150% / 200%」按钮；居中短暂 overlay 显示“150%”/“适应 · 100%”。
+  双指拖动平移（`UIPanGestureRecognizer`，仅 zoom>1 生效），平移范围按缩放后内容
+  相对视口的溢出量钳制。视频层只做本地 `scaleEffect + offset`，不改 PC 屏幕；
+  触屏/点击映射使用「aspect-fit + zoom + pan 后的内容矩形」，因此点击仍落在原 PC
+  坐标；缩放后原三种手势模式仍可用。
+- **I 系统音频**：工具 sheet →「播放电脑系统声音」开关/静音。`GET /api/audio`
+  带配对 header 读 `application/octet-stream` 的裸 `pcm_s16le`，从
+  `x-audio-rate/x-audio-channels` 取 48000/2（有安全区间），用
+  `AVAudioEngine + AVAudioPlayerNode` + AVAudioSession `.playback` 播放。处理任意
+  网络分块及**残留半帧**（按 `channels*2` 字节对齐），断线/EOF/503 自动退避重连，
+  401 停止并走配对失败；关闭音频或进后台会断开 `/api/audio`，PC 端约 1.5 秒后恢复
+  其默认输出。**不做手机麦克风/音频录制。**
+- **J 文件面板**：工具 sheet →「文件浏览与传输」。按任务给定接口（PC 端
+  `file_server.py` 端口 8796，用当前线路同主机名）：
+  `GET /api/files?path=` 列表、`GET /api/download?path=` 下载（存到临时目录后弹
+  `UIActivityViewController` 系统分享/存到“文件”）、`POST /api/upload?path=&name=`
+  raw body（`fileImporter` 选文件，`uploadTask(fromFile:)` 上传，成功后提示并刷新）。
+  已按落盘的 `pc-file-server/README.md` 对齐：路径是 `/` 分隔的相对路径、根为空串；
+  entries 的 `name` 是单文件名；下载保存用列表里的文件名；上传显式设置
+  `Content-Length`（file server 拒绝 chunked，≤500 MiB）、显示响应里实际保存名
+  （同名时服务器自动加 ` (1)`）；401 等错误读取 `message` 字段（错误码字段是
+  `error`，客户端不依赖它）；使用 `ok/entries` 和 `ok/name/size`。全部带
+  `x-phone-control-pair`。
+- **K 虚拟手柄**：设置页 Toggle「显示手柄按钮」（`UserDefaults` 持久化，默认关）；
+  开启后工具 sheet 出现「🎮 手柄」按钮，点击打开并自动收起工具 sheet。打开手柄层
+  时其它 toolbar 全部隐藏，有「收起」按钮。
+  - 左侧**按住连续滑动的拇指摇杆**：旋钮随手指并限制在半径内，按归一化偏移的死区
+    0.28 持续判定 W/A/S/D（上/下/左/右，可对角同时两键）；方向改变时只对移除的
+    方向发 `key-up`、新增方向发 `key-down`；松开摇杆才全部 `key-up`。不是四个方向
+    按钮点击，也不是“滑一下发一次动作”。
+  - 右侧按住键：A=Space、B=E、X=F、Y=R；按下发 `key-down`，抬起发 `key-up`，
+    多指/重复按住用局部计数，计数从 0→1 才发 down，1→0 才发 up。
+  - 顶部小键：Tab、Escape、Enter、`1`、`2`、`3` → `type:"key", modifiers:[]`。
+  - 关闭手柄、关闭「显示手柄按钮」、打开的控制/设置 sheet 使输入失效、视频断线/
+    重连、暂停、进后台都会调用 `releaseAllGamepadKeys()`，对每个仍按住的键发一次
+    `key-up` 并清计数；`InputQueue.releaseNow()` 的 `release` 作为额外兜底。
 
 ---
 
@@ -53,8 +133,8 @@ Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=max` 返回
 - **生命周期**：进后台释放输入、停 URLSession、flush 解码器/显示层；回前台重新
   开流。显示层设置了 `preventsDisplaySleepDuringVideoPlayback = true`。
 
-**没有实现（任务未要求）**：系统声音 `/api/audio`、键盘/文字输入、滚轮、长按右键、
-双击、多指手势、画质档位切换（固定 `q=max`）、二维码扫描、App 图标资源。
+**没有实现（不在本次范围）**：画质档位切换（固定 `q=max`）、二维码扫描、App 图标
+资源、双指滑动滚动（可选未做）、手机麦克风/音频录制、本地文件预览。
 
 ---
 
@@ -74,12 +154,22 @@ Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=max` 返回
 | `NativeRemote/Video/AnnexBParser.swift` | Annex-B 起始码扫描 + NAL 切分（去起始码、去尾部零、取 `nal_unit_type`） |
 | `NativeRemote/Video/H264VideoPipeline.swift` | SPS/PPS → format description；硬件 VT 解码；PTS/CMBlockBuffer/CMSampleBuffer；显示层背压与最新画面合并 |
 | `NativeRemote/Views/VideoSurfaceView.swift` | `UIViewControllerRepresentable`，把 pipeline 持有的那一个 `AVSampleBufferDisplayLayer` 铺到全屏，布局时只改 frame |
-| `NativeRemote/Views/GestureCaptureView.swift` | SwiftUI `DragGesture`；8 pt 轻点/拖动判定；aspect-fit 反算归一化坐标 |
-| `NativeRemote/Views/SettingsView.swift` | `NavigationStack + Form` 设置页；地址/token、显示 token、恢复默认、保存并连接 |
-| `NativeRemote/Views/RemoteRootView.swift` | 全屏 ZStack：视频、手势层、连接状态卡片、右上角齿轮设置、底部 toast |
+| `NativeRemote/Models/GestureMode.swift` | v1.1 三手势模式枚举与持久化 key |
+| `NativeRemote/Networking/RemoteControlClient.swift` | v1.1 `/api/status` 轮询、cursor、暂停/管理员输入状态与 `POST /api/input/elevate` |
+| `NativeRemote/Audio/SystemAudioStreamer.swift` | v1.1 `/api/audio` 下载、s16le→Float32、AVAudioEngine/PlayerNode 播放与重连 |
+| `NativeRemote/Networking/FileTransferService.swift` | v1.1 端口 8796 文件列表/下载/上传 |
+| `NativeRemote/Views/GestureCaptureView.swift` | v1.1 UIKit 三模式触摸状态机（滚动/拖动/触控板、长按、双击、右键） |
+| `NativeRemote/Views/KeyboardPanelView.swift` | v1.1 键盘 sheet：按键/组合/TextEditor 文本 |
+| `NativeRemote/Views/ToolsPanelView.swift` | v1.1 工具 sheet：键盘/文件/音频/手柄/管理员/暂停入口 |
+| `NativeRemote/Views/FileBrowserView.swift` | v1.1 文件浏览、下载分享、fileImporter 上传 |
+| `NativeRemote/Views/GamepadOverlayView.swift` | v1.1 虚拟手柄：连续拇指摇杆、多指按住键、顶部小键 |
+| `NativeRemote/Views/RemoteHUDViews.swift` | v1.1 底部模式/缩放胶囊、线路 badge、暂停横幅、缩放 HUD |
+| `NativeRemote/Views/SettingsView.swift` | 地址/token、Wi‑Fi 备用地址、手柄开关、显示 token、保存并连接 |
+| `NativeRemote/Views/RemoteRootView.swift` | 全屏 ZStack：视频（本地缩放/平移）、手势层、状态卡片、工具栏、手柄层、HUD、sheets |
 | `README.md` | 本文件 |
 | `.github/workflows/build-ipa.yml` | （队友编写）Actions 上 `xcodegen` + `xcodebuild` unsigned IPA |
 | `BUILD-WITHOUT-MAC.md` / `PROTOCOL.md` | （队友编写）无 Mac 安装文档 / 协议核对报告 |
+| `codemagic.yaml` | （队友/主会话编写）Codemagic macOS unsigned IPA 构建 |
 
 **Info.plist 关键项**
 
@@ -184,6 +274,11 @@ xcodebuild -project NativeRemote.xcodeproj -scheme NativeRemote \
 ---
 
 ## 5. 关键实现选择
+
+> 以下 5.1（视频线）、5.3（输入串行基础）仍是 v1.0 的核心说明，当前代码继续适用；
+> **5.2 的“单指直接 tap/拖动”已被 v1.1 的三模式 UIKit 手势状态机取代**，以 §0 A/H
+> 和 `GestureCaptureView.swift` 为准。v1.1 的输入队列是在 5.3 基础上扩展，不改变
+> down→move→up 的串行语义。
 
 ### 5.1 视频线
 
@@ -339,7 +434,10 @@ URLSessionDataDelegate (串行 queue)
   返回。局域网/USB 网桥 RTT 高时拖动会按最新点合并（不落后但会呈阶梯）。未在真机
   量化对比 MSE 延迟；建议实测后调 `InputQueue.minimumMoveInterval`。
 - **`release` 的网络窗口**：进后台时的 release 是 best-effort；若请求已断网发不出去，
-  PC 会在 3.5 秒后自动松开拖拽。本 App 不发送 `key-down`，不会留下按住的键盘键。
+  PC 会在 3.5 秒后自动松开拖拽，但**不会**自动松开 `key-down` 按住的键。v1.1 的
+  虚拟手柄会持有 `key-down`，所以关闭手柄/断线/暂停/后台时除了 `releaseNow()` 还会
+  逐键补发一次 `key-up`；若网络此时完全不可用，仍只能等电脑端 helper 重连/释放或
+  手动恢复。
 - **旋转瞬间**：手势层与视频层都跟随布局刷新；极短时间可能有一个触摸事件的坐标
   仍按旧 videoSize（下一次布局/手势后恢复），未做跨旋转手势迁移。
 
@@ -353,13 +451,43 @@ URLSessionDataDelegate (串行 queue)
   targets 仅 `NativeRemote`，schemes 仅 `NativeRemote`，deploymentTarget.iOS = 17.0。
 - 用 Python `plistlib` 读取 `Info.plist`：19 个 key，XML 合法；关键 ATS/本地网络/全屏
   值存在。
-- 用 `tree_sitter_swift` 解析 `NativeRemote/**/*.swift` 共 11 个文件：全部 0 个
+- 用 `tree_sitter_swift` 解析 `NativeRemote/**/*.swift` 共 20 个文件（v1.1 后）：全部 0 个
   `ERROR`/`missing` 节点（**仅证明语法树可解析，不等于类型检查通过**）。
 - 用 Python 逐行镜像 `AnnexBParser` 与 5 字节头拆包状态机，测试 3/4 字节起始码、
   AUD 尾部零与 60 种任意切包位置（**只是算法镜像测试，不是 Swift 运行结果**）。
 
-**没有执行过**：`xcodegen generate`、`xcodebuild build`、链接、代码签名、真机启动、
-VideoToolbox 硬解、触屏到 PC 的实际输入、与 Safari MSE 的延迟对比。
+**v1.0.0 已通过 Codemagic macOS xcodebuild（据主会话反馈）**；**v1.1.0 尚未**
+执行 `xcodegen generate`、`xcodebuild build`、链接、代码签名、真机启动或任何新功能
+实测（AudioToolbox 播放、文件接口、手柄按键、手势模式、缩放坐标、Wi‑Fi 回退都不
+是已验证行为）。
 
 如有 Mac 或第一次跑 GitHub Actions，请先完成真实编译，把错误/警告和真机结果补充到
 本节；如果编译器提示与上面的“最可能编译不过”一致，改完请保留一条变更记录。
+
+### v1.1.0 最可能需要 Xcode 修的点（未编译）
+
+1. **AVAudioEngine / AVAudioSession API 细节**：`SystemAudioStreamer.swift` 的
+   `AVAudioPCMBuffer.floatChannelData` 写入、`player.scheduleBuffer(..., options: [])`、
+   `AVAudioSession.setCategory(.playback, mode: .default, options: [])` /
+   `setActive(false, options: .notifyOthersOnDeactivation)` 的参数类型/可用性。若报错，
+   优先按 SDK 签名补/改标签，不改声学逻辑。
+2. **SwiftUI 视图构建器类型推断**：v1.1 新增大量 `@ViewBuilder`/`ForEach`/`Binding(get:set:)`/
+   嵌套 `NavigationLink`/`Label` 动态 String；常见错误是 “unable to type-check this
+   expression in reasonable time” 或 Label/Toggle 初始化重载。按提示把三元字符串抽成
+   `let`/computed String、把大 body 拆成小 View 即可，不要改功能语义。
+3. **UIGestureRecognizerDelegate 与 `@objc` 动作**：`RemoteGestureView` 的
+   `@objc handlePinch/handleTwoFingerPan`、`shouldRecognizeSimultaneouslyWith` 签名、
+   `UIPanGestureRecognizer.maximumNumberOfTouches`/`translation`、`RunLoop.main.add(timer,
+   forMode: .common)` 的 Swift 名称。若 selector 找不到，把方法改成 internal `@objc`。
+4. **`FileBrowserView` 的 `.fileImporter` 结果类型**：代码显式用了
+   `allowsMultipleSelection:false`，闭包按 `Result<[URL], Error>` 解包；若当前 SDK 的
+   重载选到 `Result<URL,Error>`，把 `.success(let urls)` 改成 `.success(let url)`。
+   `ShareSheetView` 的 `UIActivityViewController`/`.sheet(item:)` 与 `UniformTypeIdentifiers`
+   引入也需要确认。
+5. **模型/视图新属性初始化与访问级别**：`RemoteSessionModel` 的 `@Published`
+   多个无默认值字段都在 `init` 赋值，`isAwaitingVideoOrStreaming` 是 computed var；
+   `ShareItem`/`GamepadTapKey` 等 file-private 类型配 `@State`/`ForEach` 的
+   `Identifiable` 约束。若报 “private type cannot be used in a property” 或
+   “cannot find in scope”，相应提升为 `internal`/补 `id`。文件接口已按
+   `pc-file-server/README.md` 对齐（空根路径、`/` 分隔、上传 Content-Length 与
+   实际保存名）。

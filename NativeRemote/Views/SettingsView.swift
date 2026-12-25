@@ -5,6 +5,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var serverDraft: String
+    @State private var fallbackDraft: String
     @State private var tokenDraft: String
     @State private var revealToken = false
     @State private var errorText: String?
@@ -12,6 +13,7 @@ struct SettingsView: View {
     init(model: RemoteSessionModel) {
         self.model = model
         _serverDraft = State(initialValue: model.server)
+        _fallbackDraft = State(initialValue: model.fallbackServer)
         _tokenDraft = State(initialValue: model.pairToken)
     }
 
@@ -23,6 +25,16 @@ struct SettingsView: View {
                         "服务器地址",
                         text: $serverDraft,
                         prompt: Text("http://192.168.137.1:8791")
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .keyboardType(.URL)
+                    .textContentType(.URL)
+
+                    TextField(
+                        "Wi‑Fi 备用地址（可留空）",
+                        text: $fallbackDraft,
+                        prompt: Text("http://192.168.1.108:8791")
                     )
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -45,6 +57,10 @@ struct SettingsView: View {
                     Button("恢复默认服务器地址") {
                         serverDraft = RemoteSettings.defaultServer
                     }
+
+                    Button("恢复默认 Wi‑Fi 备用地址") {
+                        fallbackDraft = RemoteSettings.defaultFallbackServer
+                    }
                 } header: {
                     Text("电脑地址与配对")
                 } footer: {
@@ -53,6 +69,7 @@ struct SettingsView: View {
                         默认地址 http://192.168.137.1:8791 是电脑的 USB NCM 网桥地址。
                         pairToken 可在电脑端「掌上遥控」里复制；也可以直接粘贴带 ?k= 的配对链接，
                         保存时会自动提取令牌。
+                        USB 主地址超时/断网（非 401）后会自动尝试上面的 Wi‑Fi 备用地址。
                         """
                     )
                 }
@@ -63,6 +80,20 @@ struct SettingsView: View {
                             .font(.footnote)
                             .foregroundStyle(.red)
                     }
+                }
+
+                Section {
+                    Toggle(
+                        "显示手柄按钮",
+                        isOn: Binding(
+                            get: { model.gamepadAvailable },
+                            set: { model.setGamepadAvailable($0) }
+                        )
+                    )
+                } header: {
+                    Text("虚拟手柄")
+                } footer: {
+                    Text("开启后，「工具」面板里会出现「🎮 手柄」按钮。关闭开关或离开 App 会立即松开所有手柄按键。")
                 }
 
                 Section {
@@ -105,7 +136,11 @@ struct SettingsView: View {
     }
 
     private func save() {
-        if let error = model.saveSettings(server: serverDraft, token: tokenDraft) {
+        if let error = model.saveSettings(
+            server: serverDraft,
+            token: tokenDraft,
+            fallbackServer: fallbackDraft
+        ) {
             errorText = error
             return
         }
