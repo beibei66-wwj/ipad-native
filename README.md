@@ -1,0 +1,365 @@
+# NativeRemote · iPad 原生低延迟遥控客户端
+
+面向 **iPad 7（iPad7,11，A10 Fusion，60 Hz，iPadOS 17.7）** 的原生 Swift 客户端，用来替代
+Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=max` 返回的裸 H.264
+字节流直接交给 VideoToolbox 硬解，再用 `AVSampleBufferDisplayLayer` 立即显示；
+触屏手势则用 `POST /api/input` 发回电脑。
+
+> **验证状态（如实说明）**
+>
+> 源码写于一台 **Windows** 电脑上：本机没有 Mac、Xcode、Swift 编译器，也没有
+> GitHub 凭据，所以 **这份工程尚未经过 `xcodegen`/`xcodebuild` 的真实编译，更
+> 没有在 iPad 上跑过**。已经做过的检查只有：`project.yml` YAML 解析、`Info.plist`
+> XML/plist 解析、全部 `.swift` 的 tree-sitter 语法解析（0 个 syntax error），以及
+> 对照电脑端服务端源码和 `PROTOCOL.md` 的协议核对。**第一次编译请按下面
+> “最可能编译不过的点”逐项看日志**，并回到本文档更新验证状态。
+
+没有 Mac 的 GitHub Actions 构建、下载 unsigned IPA、Windows Sideloadly 签名安装
+流程写在同目录的 [BUILD-WITHOUT-MAC.md](BUILD-WITHOUT-MAC.md)。电脑端线格式与认证
+的详细核对证据在 [PROTOCOL.md](PROTOCOL.md)。
+
+---
+
+## 1. 已实现功能
+
+- **原生全屏视频**：`AVSampleBufferDisplayLayer` + `videoGravity = .resizeAspect`，
+  黑色背景铺满，旋转时只改 layer frame；不经过 WKWebView、AVPlayer 或 MSE。
+- **VideoToolbox 硬解**：`H264VideoPipeline` 从 SPS/PPS 构造
+  `CMVideoFormatDescription`，创建 **要求硬件加速** 的 `VTDecompressionSession`，
+  把解码出的 `CVPixelBuffer` 包成立即显示的 `CMSampleBuffer` 入队显示层。
+- **Annex-B → AVCC**：每个 AU 的 AUD/起始码/尾部零处理、SPS(7)/PPS(8) 保存、
+  IDR(5)/非 IDR(1) 取 VCL NAL、四字节大端长度前缀、`NotSync` 附件，全部在
+  原生代码完成。
+- **配对与设置**：App 内可编辑服务器地址（默认 `http://192.168.137.1:8791`）与
+  `pairToken`；签发到 `UserDefaults`，重启仍保留。粘贴带 `?k=` 的配对链接可自动
+  提取令牌与服务器源地址。
+- **认证方式**：`GET /api/h264` 和 `POST /api/input` 的每个请求都带
+  `x-phone-control-pair: <pairToken>`。**不使用** `/api/h264?k=`——服务端只对 `/`
+  消费 `k`，对 `/api/*` 不认 query token（见 `PROTOCOL.md` §1.2）。
+- **触屏手势**：
+  - 轻点（移动 < 8 pt）→ `{"type":"tap","x":…,"y":…,"button":"left"}`；
+  - 拖动（越过 8 pt 阈值）→ `down`（起点）→ 最新的 `move` → 松手前补一个末点
+    `move` → `up`；
+  - 坐标是相对**视频可见内容矩形**（aspect-fit 去掉黑边后）的 0…1 归一化值，
+    不是屏幕像素。
+- **输入不积压**：请求严格串行；拖动只保留最新未发点；约 55 次/秒上限，低于服务端
+  80 次/秒令牌桶；遇到 429 短暂退避；401 进入“配对失败”；423 进入暂停提示并尝试
+  `release`。
+- **安全兜底**：进后台、失去流、解码/显示错误时都发 `{"type":"release"}`（不耗
+  令牌、暂停/限流也放行），`down` 之后超过 3.5 秒没动的旧拖动还会被 PC 自动松开。
+- **重连**：HTTP 200 后 6 秒无画面、连接后 8 秒无响应、EOF、长度非法、解码错误、
+  显示层失败、网络错误、应用回前台——都会走重连状态机；退避 0.5 → 1 → 2 → 3 → 5 秒；
+  401 不重试，直接显示设置入口。
+- **生命周期**：进后台释放输入、停 URLSession、flush 解码器/显示层；回前台重新
+  开流。显示层设置了 `preventsDisplaySleepDuringVideoPlayback = true`。
+
+**没有实现（任务未要求）**：系统声音 `/api/audio`、键盘/文字输入、滚轮、长按右键、
+双击、多指手势、画质档位切换（固定 `q=max`）、二维码扫描、App 图标资源。
+
+---
+
+## 2. 文件清单
+
+工程只新增 `ipad-native/` 下的文件；未改任何 PC 端现有代码。
+
+| 文件 | 作用 |
+|---|---|
+| `project.yml` | XcodeGen 唯一工程描述；target/scheme/Product 都是 `NativeRemote`，bundle id `com.dsh.phonecontrol.native`，iOS 17.0，iPad only，无 Storyboard/xib/Asset Catalog |
+| `NativeRemote/Resources/Info.plist` | 手写 Info.plist：ATS 明文、本地网络说明、仅全屏、方向、SwiftUI 空 LaunchScreen |
+| `NativeRemote/NativeRemoteApp.swift` | `@main struct NativeRemoteApp: App`，`WindowGroup` + `scenePhase` 生命周期转发 |
+| `NativeRemote/Models/RemoteEndpoint.swift` | `RemoteSettings` 归一化（含 `?k=` 提取）、`RemoteEndpoint`（只保留 scheme/host/port + token）、统一请求构造（每个请求带配对 header） |
+| `NativeRemote/Session/RemoteSessionModel.swift` | App 状态机：设置持久化、首帧/无帧超时、重连退避、生命周期、显示状态、toast、连接 `pipeline`/`streamClient`/`inputQueue` |
+| `NativeRemote/Networking/H264StreamClient.swift` | `URLSessionDataDelegate` 长连接；5 字节头拆包、8 MiB 长度上限、响应 header 解析、HTTP 错误体、无帧 watchdog |
+| `NativeRemote/Networking/InputQueue.swift` | 单飞串行 `POST /api/input`、最新点合并、55 Hz 节流、429 退避、release、401/423 分类 |
+| `NativeRemote/Video/AnnexBParser.swift` | Annex-B 起始码扫描 + NAL 切分（去起始码、去尾部零、取 `nal_unit_type`） |
+| `NativeRemote/Video/H264VideoPipeline.swift` | SPS/PPS → format description；硬件 VT 解码；PTS/CMBlockBuffer/CMSampleBuffer；显示层背压与最新画面合并 |
+| `NativeRemote/Views/VideoSurfaceView.swift` | `UIViewControllerRepresentable`，把 pipeline 持有的那一个 `AVSampleBufferDisplayLayer` 铺到全屏，布局时只改 frame |
+| `NativeRemote/Views/GestureCaptureView.swift` | SwiftUI `DragGesture`；8 pt 轻点/拖动判定；aspect-fit 反算归一化坐标 |
+| `NativeRemote/Views/SettingsView.swift` | `NavigationStack + Form` 设置页；地址/token、显示 token、恢复默认、保存并连接 |
+| `NativeRemote/Views/RemoteRootView.swift` | 全屏 ZStack：视频、手势层、连接状态卡片、右上角齿轮设置、底部 toast |
+| `README.md` | 本文件 |
+| `.github/workflows/build-ipa.yml` | （队友编写）Actions 上 `xcodegen` + `xcodebuild` unsigned IPA |
+| `BUILD-WITHOUT-MAC.md` / `PROTOCOL.md` | （队友编写）无 Mac 安装文档 / 协议核对报告 |
+
+**Info.plist 关键项**
+
+- `NSAppTransportSecurity.NSAllowsArbitraryLoads = true`：`http://192.168.137.1:8791`
+  是纯 HTTP 且是数字 IP，`NSExceptionDomains` 无法按 IP 放行，因此对整个 App 放开
+  明文 HTTP；同时保留 `NSAllowsLocalNetworking = true`。这是本 App 的明确取舍，
+  若要上架可收紧为仅 HTTPS 或配合自签 CA。
+- `NSLocalNetworkUsageDescription`：iOS 14+ 首次访问局域网会弹权限，需有说明文字。
+- `UIRequiresFullScreen = true`、`UIStatusBarHidden = true`、iPad 四方向、`UILaunchScreen`
+  空字典（SwiftUI 原生分辨率启动，无 LaunchScreen.storyboard）。
+- 没有 `NSBonjourServices`，因为本 App 不做 mDNS 发现，直接连用户填的地址。
+
+---
+
+## 3. 编译方法
+
+### 3.1 GitHub Actions（没有 Mac，推荐）
+
+把 **`ipad-native/` 目录里的内容放到 GitHub 仓库根**（`.github/workflows/build-ipa.yml`、
+`project.yml`、`NativeRemote/` 同级），push `main` / `v*` tag 或在 Actions 页面手动
+`Run workflow`。workflow 会：
+
+1. `brew install xcodegen`（若 runner 没有）
+2. `xcodegen generate --spec project.yml` → `NativeRemote.xcodeproj`
+3. `xcodebuild -project NativeRemote.xcodeproj -scheme NativeRemote -configuration Release
+   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build`
+4. 打包 `dist/unsigned.ipa` 为 Artifact / Release
+
+**注意**：如果仓库里保留了 `ipad-native/` 这一层（例如把整个工作区上传），GitHub 只读
+仓库根 `.github/workflows`，此时需要把 workflow 放到根 `.github/workflows/`；该
+workflow 已带“若根没有 project.yml 就 `cd ipad-native`”的兜底。直接把 `ipad-native`
+内容放根最简单。
+
+CI 产物 **未签名**，不能直接点安装。Windows 上用 Sideloadly / AltStore 以你自己的
+Apple ID 重签后安装，步骤、7 天有效期、开发者模式等见
+[BUILD-WITHOUT-MAC.md](BUILD-WITHOUT-MAC.md)。
+
+### 3.2 在 Mac 上本地编译
+
+要求：macOS + Xcode 15 或更新（iOS 17 SDK）、可选 XcodeGen。
+
+```bash
+cd ipad-native
+brew install xcodegen          # 或已有 xcodegen
+xcodegen generate --spec project.yml
+open NativeRemote.xcodeproj
+```
+
+在 Xcode 里：
+
+1. 选中 `NativeRemote` target → Signing & Capabilities → 选你的 **Team**；
+2. 如果 `com.dsh.phonecontrol.native` 已被占用，改成你自己的唯一 bundle id；
+3. iPad 连线、信任电脑，选择 iPad 运行（或 Product → Archive）。
+
+不打开 Xcode 的 unsigned 命令行验证（与 CI 等价）：
+
+```bash
+xcodegen generate --spec project.yml
+xcodebuild -project NativeRemote.xcodeproj -scheme NativeRemote \
+  -configuration Debug -destination 'generic/platform=iOS' \
+  -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+```
+
+要装到真机必须签名：在 Xcode 选 Team 后直接 Run 最简单；命令行签名需要自行配
+`DEVELOPMENT_TEAM`、描述文件与 `-allowProvisioningUpdates`，本工程没有附带描述文件。
+
+**完全不用 XcodeGen 的备用路径**：在 Xcode 新建 “iOS App / SwiftUI / Interface: None”
+工程，target 名设为 `NativeRemote`、iOS 17.0、仅 iPad；把 `NativeRemote/` 下的
+`.swift` 文件按分组加入 target（`Resources/Info.plist` 不要作为 resource 加入），再把
+本工程的 `Info.plist` 内容合并进 target 的 Info 设置即可。`project.yml` 只是自动
+生成 `.xcodeproj`，没有任何外部 Swift 包依赖。
+
+> **模拟器**：可以 `xcodebuild`，但 iOS 模拟器没有 A10/VideoToolbox 硬件解码，运行
+> 时很可能看到“无法创建 VideoToolbox 硬件 H.264 解码会话”。本 App 的目标是真机，
+> 不要用模拟器结果判断视频功能。
+
+---
+
+## 4. 使用
+
+1. 电脑端先启动「掌上遥控」，确认 iPad 能访问电脑 USB NCM 网桥地址
+   `192.168.137.1:8791`（或你的同一局域网地址）。
+2. 第一次打开 App 会自动弹「连接设置」：
+   - **服务器地址**：默认 `http://192.168.137.1:8791`；可写 IP:端口，省略 `http://`
+     会自动补；带路径的地址会只保留 scheme/host/port。
+   - **配对令牌**：电脑端显示的 `pairToken`（48 位 hex）。也可以直接粘贴
+     `http://<host>:8791/?k=<pairToken>`，保存时会提取 `k` 并填入。
+3. 点「保存」或「保存并连接」。首次访问局域网时 iOS 会弹本地网络权限，允许后才会
+   收到画面。
+4. 全屏后：**轻点** = 左键单击；**按住拖动** = 左键拖拽（按下-移动-抬起）。黑边区域
+   的手势会被忽略；拖到边缘会 clamp 到 0/1。右上角齿轮随时打开设置。
+5. 连接中断时，屏幕中间的卡片显示原因，「立即重试」立刻重连；「设置」可改地址/token。
+   若电脑刷新了配对码，旧 token 会持续 401，必须进设置换新 token。
+
+已保存的 `UserDefaults` key：
+
+- `com.dsh.phonecontrol.native.serverURL`
+- `com.dsh.phonecontrol.native.pairToken`
+
+（若要让 App 忘记配对，可在 iPad 设置里删除 App 后重装，或改掉 token 保存即可。）
+
+---
+
+## 5. 关键实现选择
+
+### 5.1 视频线
+
+```
+URLSessionDataDelegate (串行 queue)
+  └─ 累积字节 → uint32BE len + flags(bit0=key) + Annex-B AU
+       └─ AnnexBParser → [NAL(type, Data)]
+            ├─ type 7/8 → SPS/PPS（与缓存逐字节比较）
+            ├─ type 5/1 → 4 字节大端长度前缀拼成 AVCC
+            └─ H264VideoPipeline（串行 decode queue）
+                 ├─ CMVideoFormatDescriptionCreateFromH264ParameterSets(..., nalUnitHeaderLength: 4)
+                 ├─ VTDecompressionSessionCreate(要求硬件解码)
+                 ├─ VTDecompressionSessionDecodeFrame(同步，无异步标志)
+                 │    └─ 输出回调：CVPixelBuffer → CMSampleBufferCreateReadyWithImageBuffer
+                 │         + kCMSampleAttachmentKey_DisplayImmediately
+                 └─ DispatchQueue.main（只保留最新待显示画面）→ AVSampleBufferDisplayLayer.enqueue
+```
+
+为什么用显式 `VTDecompressionSession` 而不是直接把压缩样本交给显示层：
+
+- 可以明确要求 A10 硬件解码，失败立刻反馈，不会静默退化；
+- 解码输出的 `CVPixelBuffer` 是独立图像，显示层不 ready 时丢的是**已解码画面**，
+  不会破坏 H.264 解码参考链，也不会让队列越积越旧；
+- 显示层只负责渲染 IOSurface-backed 图像，不参与 H.264 解码状态机。
+
+细节：
+
+- **PTS**：线上无 PTS/DTS，所以用全局 `frameIndex / 60` 合成单调 PTS；`decodeTimeStamp = .invalid`；
+  `duration = 1/60`。不用于音画同步（此流无音频），只给工具链一个合法时基。
+- **参数集**：只在 IDR（包含 type 5 的 AU）上建立/重建格式。参数集变了先 invalidate
+  旧解码会话、重建 format+session，再从这个 IDR 开始；参数集相同不会每个 IDR 都 flush。
+  若在非 IDR 上看到新参数集，会丢弃到下一个 IDR。
+- **AVCC**：只保留 type 5/1 VCL NAL，按出现顺序拼 `[UInt32 BE len][NAL]`；SPS/PPS 进
+  format description，AUD/SEI/filler 丢弃。非 IDR 设置
+  `kCMSampleAttachmentKey_NotSync = kCFBooleanTrue`。
+- **立即显示**：对解码后的图像样本设置
+  `kCMSampleAttachmentKey_DisplayImmediately = kCFBooleanTrue`，并把显示层的
+  `controlTimebase` 留空（默认立即模式）；不依赖 PTS 排程。
+- **背压**：main queue 上只保留一个 `pendingDisplaySample`（最新者胜出）；若
+  `layer.isReadyForMoreMediaData == false` 就丢该已解码帧，下一帧（不必是 IDR）继续；
+  只在每次 reset/格式切换后尚未送入任何画面时允许“未 ready 也送 1 帧”来启动渲染，
+  不会无限堆积，也不会出现显示层越排越长的延迟。
+- **首帧超时**：状态机在 `.connecting/.receiving` 等首个可显示帧，6 秒超时重连；
+  `H264StreamClient` 另有 6 秒无完整包 watchdog，覆盖“HTTP 200 但 ffmpeg 未启动/无帧”。
+- **认证/重连**：401 → `.unauthorized(message)` + 设置入口，不自动重试；其余错误
+  0.5/1/2/3/5 秒退避；收到首个可显示帧才把重试计数清零。
+
+### 5.2 坐标与手势
+
+- 视频按 `.resizeAspect` 适配全屏，`GestureCaptureView` 用
+  `min(viewW/videoW, viewH/videoH)` 算出实际内容矩形，再换算 `(x - rect.minX)/rect.width`，
+  结果 clamp 到 0…1。
+- 手指起点在内容矩形外（黑边）时手势不启动；一旦跨过阈值开始拖动，之后越界位置会
+  clamp 到 `[0,1]`，保证能拖到 PC 屏幕最边缘。
+- 轻点只在抬起时发一次 `tap`；拖动在越过阈值时才开始发 `down`（起点），所以轻点
+  不会先留下一次无意义的按下。拖动结束先发末点 `move`，再发 `up`，与 `web/app.js` 一致。
+
+### 5.3 输入发送器
+
+- 所有 `/api/input` 请求在一个串行 `queue` 上：同一时刻最多一个 in-flight；下一请求
+  等上一请求回调后再发，保证 `down → move → up` 不乱序。
+- 移动点合并：如果 `pending.last` 也是 `.move` 就替换；已经 in-flight 的旧 move
+  无法撤回，最新点会在它完成后立刻发。
+- 50–60 Hz 上限：`minimumMoveInterval = 1/55 s`；非 move（tap/down/up）不受这个节流
+  影响，`release` 清空队列并优先发送。
+- JSON 由 `JSONSerialization` 生成，`x/y` 是 Double 0…1；每个输入请求都带配对 header，
+  **不带 Origin**（服务端会拒绝跨站 Origin）。
+- 响应分类：401 清队列 → `onUnauthorized`；423/`code:"paused"` 清队列并补一个
+  `release`；429 退避 0.2 s；其他非 2xx 或 `ok != true` 发 toast，但不吞掉后续 up。
+- 网络错误只 toast、不重试输入本身（避免动作在恢复后迟到重放）；后续队列继续走，
+  必要时 `release` 负责松开鼠标。
+
+### 5.4 屏幕方向与全屏
+
+- App 是 iPad-only + `UIRequiresFullScreen`，不能进入 Split View；四方向都支持。
+- Root ZStack 中书层/视频/手势层 `ignoresSafeArea()`，状态卡片/齿轮按安全区停留；
+  `.statusBarHidden(true)` 和 `.persistentSystemOverlays(.hidden)` 进入沉浸式。
+- `VideoSurfaceController` 在 `viewDidLayoutSubviews` 里用 `CATransaction` 关闭隐式动画
+  地更新 layer frame；不重建 layer、不重建解码器。
+
+---
+
+## 6. 最可能编译不过的点（按可能性排序）
+
+以下是本机无法验证、最值得先看 Xcode/Actions 日志的地方。**不要把这些当成已修复。**
+
+1. **`VTDecompressionSessionDecodeFrame` 的重载/SDK 版本**
+   `H264VideoPipeline.swift` 用的是旧签名
+   `VTDecompressionSessionDecodeFrame(_:sampleBuffer:flags:frameRefcon:infoFlagsOut:)`。
+   iOS 18 SDK 新增了带 `frameOptions:` 的重载（iOS 18+），旧 API 仍在但可能产生
+   deprecation/重载解析问题。若 Xcode 报 “extra argument / no exact matches”，先确认
+   选中了哪个 Xcode 版本；保底是改写为 iOS 18 重载并 `frameOptions: nil`（部署目标
+   仍 17 时要加可用性判断），或换用 `VTDecompressionSessionDecodeFrame(...outputHandler:)`。
+2. **CoreMedia / VideoToolbox 的 C 指针与回调桥接**
+   `CMVideoFormatDescriptionCreateFromH264ParameterSets` 的 `&pointers`/`&sizes`、
+   `VTDecompressionOutputCallbackRecord` 的 `@convention(c)` 回调参数个数/类型、
+   `CFBoolean`/`CFDictionarySetValue` 附件辅助函数、`CMBlockBufferCreateWithMemoryBlock`
+   的 `memoryBlock: nil` 与 `flags: 0` 都是类型最挑剔的地方。若报 “cannot convert
+   value of type …”，优先按编译器提示调整显式类型（例如把 `true` 改 `kCFBooleanTrue`、
+   用 `[UnsafePointer<UInt8>]` 的 `withUnsafeBufferPointer` 版本、或给 `formatDescription`
+   标 `CMVideoFormatDescription?`）。逻辑不变。
+3. **`CMBlockBuffer` / `CMSampleBuffer` / 附件构造**
+   `CMBlockBufferCreateWithMemoryBlock(..., memoryBlock: nil, flags: 0)`、
+   `CMBlockBufferReplaceDataBytes(with:blockBuffer:offsetIntoDestination:dataLength:)`、
+   `CMSampleBufferCreateReady` 的 `sampleSizeEntryCount/sampleSizeArray`，以及
+   `CMSampleBufferGetSampleAttachmentsArray` → `unsafeBitCast(... CFMutableDictionary)`
+   → `CFDictionarySetValue` 的附件辅助函数，是最容易出现 “cannot convert / extra
+   argument” 的一段。附件函数已经按社区常见写法把 `kCFBooleanTrue` 内联，若仍报
+   错，按编译器提示显式写出 `UnsafePointer<Int>` / `CFMutableDictionary` 类型或
+   改用 `CMSetAttachment` 即可，协议逻辑不变。
+4. **XcodeGen 的 `project.yml` 解释**
+   顶层 `schemes: NativeRemote` 的 `build.targets.NativeRemote: all` 语法、
+   `options.deploymentTarget.iOS` 的版本字符串被旧版 XcodeGen 误读，都会报 spec
+   validation error 或生成不了 scheme。workflow 用 Homebrew 最新版 XcodeGen 的预期下
+   这些写法合法；若失败，先升级 XcodeGen，并核对 `xcodebuild -list` 是否列出
+   `NativeRemote`。不要删掉顶层 `schemes` 后只靠 Xcode 自动建 scheme，CI 直接按名字取 scheme。
+5. **SwiftUI API 的可用性/重载**
+   代码用了 iOS 17 的两参数 `onChange(of:)`、`NavigationStack`、`.persistentSystemOverlays`、
+   `.background(.ultraThinMaterial, in:)`、`foregroundStyle` 等。在 Xcode 15+/iOS 17 SDK
+   下应全部可用；若用旧 Xcode 会在这些 modifier 上报 “only available in iOS …”。
+   请确认 runner 的 Xcode ≥ 15 且 deployment target 为 17.0。另一个次要风险是
+   `OperationQueue.underlyingQueue` 与串行 `queue.sync` 的运行时死锁（不是编译错误）：
+   若 App 启动后卡在 URLSession 队列，先把 `H264StreamClient` 改回独立 `OperationQueue`
+   并用锁保护状态。
+
+如果编译只报一处，优先怀疑 1–3；如果 `xcodegen` 没生成 scheme，优先查 4；如果错误是
+“only available in iOS”，查 5。
+
+---
+
+## 7. 运行时尚未验证的风险与排查
+
+- **硬件解码被拒**：`kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`
+  让 `max` 档（Baseline 4.2）以外的 SPS 直接失败。当前固定 `q=max`，
+  A10 理论上支持 1080p60 Baseline 4.2。如果真机显示“无法创建 VideoToolbox 硬件
+  H.264 解码会话”，先看电脑端是否真的在输出 SPS profile 66 / level 4.2（QSV 的
+  constraint flags 为 0x00，见 `PROTOCOL.md` §2.1）；可把该键暂时改成只
+  `EnableHardwareAcceleratedVideoDecoder: true` 做实验，但要接受可能软解、帧率下降。
+- **首次弹本地网络权限前就连接**：若用户拒绝权限，流会连接失败并进入重试；到
+  iPad 设置 → 隐私与安全性 → 本地网络 里为本 App 打开即可。
+- **ATS**：已放开 `NSAllowsArbitraryLoads`；若系统仍提示明文被阻止，检查是否被
+  签名工具改写了 Info.plist，或服务器地址用了 HTTPS（当前客户端不会处理自签证书，
+  `URLSession` 默认拒绝自签 CA，需要额外信任流程，不在本次范围）。
+- **黑屏但有 200**：可能编码器未产出、SPS/PPS 没随 IDR 到达、硬件会话建立失败、
+  显示层未 ready。6 秒首帧超时会显示重连卡片，不会静默假死；抓 Xcode 设备日志看
+  `OSStatus` 与文本。未内置诊断日志页面。
+- **配对刷新**：电脑端轮换 pairToken 会关闭所有 `/api/h264` 连接并让旧 token 变 401；
+  客户端应显示“配对失败”，进设置换 token 后保存并连接，不要只点“立即重试”。
+- **60 fps 不保证**：服务端参数没有 `-r`，`PROTOCOL.md` 说明 60 只是名义值；本 App
+  不按真实时钟重采样 PTS，仅用合成序号，显示依赖 DisplayImmediately。若实际 WGC
+  抓帧或 QSV 编码掉帧，感受到的帧率会低于 60。
+- **触控延迟**：输入专用串行 HTTP 队列 + 55 Hz move 上限；每条请求都要等上一请求
+  返回。局域网/USB 网桥 RTT 高时拖动会按最新点合并（不落后但会呈阶梯）。未在真机
+  量化对比 MSE 延迟；建议实测后调 `InputQueue.minimumMoveInterval`。
+- **`release` 的网络窗口**：进后台时的 release 是 best-effort；若请求已断网发不出去，
+  PC 会在 3.5 秒后自动松开拖拽。本 App 不发送 `key-down`，不会留下按住的键盘键。
+- **旋转瞬间**：手势层与视频层都跟随布局刷新；极短时间可能有一个触摸事件的坐标
+  仍按旧 videoSize（下一次布局/手势后恢复），未做跨旋转手势迁移。
+
+---
+
+## 8. 复现本次静态检查
+
+在 Windows 上（本机实际执行过的）：
+
+- 用 PyYAML 读取 `project.yml`：顶层键为 `name/options/schemes/settings/targets`，
+  targets 仅 `NativeRemote`，schemes 仅 `NativeRemote`，deploymentTarget.iOS = 17.0。
+- 用 Python `plistlib` 读取 `Info.plist`：19 个 key，XML 合法；关键 ATS/本地网络/全屏
+  值存在。
+- 用 `tree_sitter_swift` 解析 `NativeRemote/**/*.swift` 共 11 个文件：全部 0 个
+  `ERROR`/`missing` 节点（**仅证明语法树可解析，不等于类型检查通过**）。
+- 用 Python 逐行镜像 `AnnexBParser` 与 5 字节头拆包状态机，测试 3/4 字节起始码、
+  AUD 尾部零与 60 种任意切包位置（**只是算法镜像测试，不是 Swift 运行结果**）。
+
+**没有执行过**：`xcodegen generate`、`xcodebuild build`、链接、代码签名、真机启动、
+VideoToolbox 硬解、触屏到 PC 的实际输入、与 Safari MSE 的延迟对比。
+
+如有 Mac 或第一次跑 GitHub Actions，请先完成真实编译，把错误/警告和真机结果补充到
+本节；如果编译器提示与上面的“最可能编译不过”一致，改完请保留一条变更记录。
