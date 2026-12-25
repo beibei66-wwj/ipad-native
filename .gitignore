@@ -1,0 +1,19 @@
+# Build outputs are produced by GitHub Actions, never committed.
+build/
+DerivedData/
+dist/
+*.xcarchive
+*.ipa
+*.dSYM.zip
+
+# Xcode per-user state
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+project.xcworkspace/xcuserdata/
+
+# macOS / tooling
+.DS_Store
+.check-tools/
+*.swp

@@ -1,0 +1,306 @@
+name: Build unsigned IPA (NativeRemote)
+
+# ---------------------------------------------------------------------------
+# Builds the iPadOS SwiftUI client on a GitHub-hosted macOS runner, WITHOUT a
+# Mac and WITHOUT any Apple signing identity, and uploads an *unsigned* IPA:
+#
+#     Payload/NativeRemote.app  ->  unsigned.ipa
+#
+# The IPA cannot be installed as-is. On Windows, sign + install it locally
+# with Sideloadly (or AltStore/AltServer) using your own free Apple ID.
+# No Apple ID / password / token / secret is needed (or accepted) by this CI.
+#
+# The repo root is expected to be the contents of ipad-native/:
+#     .github/workflows/build-ipa.yml   <- this file (must be at repo ROOT)
+#     project.yml                       <- XcodeGen source of truth
+#     NativeRemote/                     <- Swift sources + Info.plist (+ assets)
+#     BUILD-WITHOUT-MAC.md
+#
+# The real Xcode project is generated in CI:
+#     xcodegen generate --spec project.yml   ->  NativeRemote.xcodeproj
+# then:
+#     xcodebuild -project NativeRemote.xcodeproj -scheme NativeRemote \
+#       -configuration Release -destination 'generic/platform=iOS' \
+#       CODE_SIGNING_ALLOWED=NO ... build
+#
+# If you rename the target/scheme/product, edit the env block below:
+#   PROJECT_NAME   product + target name        (default NativeRemote)
+#   PROJECT_FILE   generated .xcodeproj path    (default NativeRemote.xcodeproj)
+#   WORKSPACE_FILE optional .xcworkspace path   (empty = not used)
+#   SCHEME_NAME    scheme passed to -scheme     (default NativeRemote)
+# Also change the matching names in project.yml.
+# Manual runs can override scheme/configuration/xcode_version in the UI.
+# ---------------------------------------------------------------------------
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      scheme:
+        description: 'Xcode scheme to build (default: NativeRemote)'
+        required: false
+        default: 'NativeRemote'
+      configuration:
+        description: 'Build configuration (default: Release)'
+        required: false
+        default: 'Release'
+      xcode_version:
+        description: 'Optional Xcode version to select, e.g. 16.4 (must be installed on the runner; empty = runner default)'
+        required: false
+        default: ''
+
+# Needed only for the optional tag -> GitHub Release upload step (uses the
+# built-in GITHUB_TOKEN; no personal token is configured anywhere).
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT_NAME: NativeRemote
+  PROJECT_FILE: NativeRemote.xcodeproj
+  WORKSPACE_FILE: ''
+  SCHEME_NAME: ${{ inputs.scheme || 'NativeRemote' }}
+  CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA on macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version (optional)
+        if: ${{ inputs.xcode_version != '' }}
+        shell: bash
+        env:
+          XCODE_VERSION: ${{ inputs.xcode_version }}
+        run: |
+          set -euo pipefail
+          APP="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::Xcode not found: $APP"
+            echo "Installed Xcode apps on this runner:"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          sudo xcode-select -s "$APP/Contents/Developer"
+          xcode-select -p
+
+      - name: Show toolchain versions (for the log / bug reports)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+          echo "Installed Xcode apps:"
+          ls -d /Applications/Xcode*.app || true
+
+      - name: Generate Xcode project and build unsigned .app
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # ---- Locate the project. Expected layout: repo root == ipad-native/. ----
+          # Fallback: if the parent folder was committed instead, use ipad-native/.
+          if [ ! -f project.yml ] && [ ! -d "$PROJECT_FILE" ] && [ -d ipad-native ]; then
+            cd ipad-native
+            echo "Using project subdirectory: $(pwd)"
+          fi
+          echo "XC_PROJECT_DIR=$(pwd)" >> "$GITHUB_ENV"
+
+          # ---- Regenerate the .xcodeproj from project.yml (source of truth). ----
+          if [ -f project.yml ]; then
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              echo "Installing XcodeGen with Homebrew..."
+              brew install xcodegen
+            fi
+            xcodegen --version
+            xcodegen generate --spec project.yml
+          fi
+
+          # ---- Choose the xcodebuild container: workspace wins over project. ----
+          if [ -n "${WORKSPACE_FILE:-}" ] && [ -d "$WORKSPACE_FILE" ]; then
+            CONTAINER_ARGS=(-workspace "$WORKSPACE_FILE")
+          elif [ -n "${WORKSPACE_FILE:-}" ] && [ -f "$WORKSPACE_FILE" ]; then
+            CONTAINER_ARGS=(-workspace "$WORKSPACE_FILE")
+          elif [ -d "$PROJECT_FILE" ]; then
+            CONTAINER_ARGS=(-project "$PROJECT_FILE")
+          else
+            # (macOS /bin/bash is 3.2: avoid expanding possibly-empty arrays under set -u)
+            found_ws=""
+            for d in *.xcworkspace; do
+              if [ -d "$d" ]; then found_ws="$d"; break; fi
+            done
+            found_proj=""
+            for d in *.xcodeproj; do
+              if [ -d "$d" ]; then found_proj="$d"; break; fi
+            done
+            if [ -n "$found_ws" ]; then
+              CONTAINER_ARGS=(-workspace "$found_ws")
+            elif [ -n "$found_proj" ]; then
+              CONTAINER_ARGS=(-project "$found_proj")
+            else
+              echo "::error::No project.yml, .xcodeproj or .xcworkspace found in $(pwd)"
+              ls -la
+              exit 1
+            fi
+          fi
+          echo "xcodebuild container: ${CONTAINER_ARGS[*]}"
+          echo "scheme: $SCHEME_NAME   configuration: $CONFIGURATION"
+
+          # ---- Show what Xcode actually sees (the error message lists schemes). ----
+          xcodebuild -list "${CONTAINER_ARGS[@]}" || true
+
+          # ---- Build for a generic iOS device with code signing fully disabled. ----
+          # CODE_SIGNING_ALLOWED=NO is the point: the output .app has no signature.
+          xcodebuild \
+            "${CONTAINER_ARGS[@]}" \
+            -scheme "$SCHEME_NAME" \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/NativeRemote-derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Package Payload/NativeRemote.app -> unsigned.ipa and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$XC_PROJECT_DIR"
+
+          APP_ROOT="$RUNNER_TEMP/NativeRemote-derived/Build/Products/${CONFIGURATION}-iphoneos"
+          echo "Looking for .app under: $APP_ROOT"
+
+          APP=""
+          for cand in "$APP_ROOT"/*.app; do
+            [ -d "$cand" ] || continue
+            # Prefer the product that matches PROJECT_NAME; otherwise take the first .app.
+            if [ "$(basename "$cand")" = "${PROJECT_NAME}.app" ]; then
+              APP="$cand"
+              break
+            fi
+            if [ -z "$APP" ]; then
+              APP="$cand"
+            fi
+          done
+
+          if [ -z "$APP" ]; then
+            echo "::error::No .app was produced under $APP_ROOT"
+            ls -la "$APP_ROOT" 2>/dev/null || true
+            find "$RUNNER_TEMP/NativeRemote-derived/Build/Products" -maxdepth 2 -type d 2>/dev/null || true
+            exit 1
+          fi
+
+          APP_NAME="$(basename "$APP")"
+          echo "Using app bundle: $APP"
+
+          STAGE="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          ditto "$APP" "$STAGE/Payload/$APP_NAME"
+
+          # Nothing here is signed - drop anything that could confuse Sideloadly.
+          rm -rf "$STAGE/Payload/$APP_NAME/_CodeSignature"
+          rm -f "$STAGE/Payload/$APP_NAME/embedded.mobileprovision"
+          find "$STAGE/Payload" -name '.DS_Store' -delete
+          xattr -cr "$STAGE/Payload" || true
+
+          BIN_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          chmod +x "$STAGE/Payload/$APP_NAME/$BIN_NAME"
+
+          # Build the IPA: zip root must contain Payload/<name>.app (nothing else).
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          rm -f "$GITHUB_WORKSPACE/dist/unsigned.ipa" "$GITHUB_WORKSPACE/dist/unsigned.ipa.sha256"
+          ( cd "$STAGE" && zip -qry "$GITHUB_WORKSPACE/dist/unsigned.ipa" Payload )
+          ( cd "$GITHUB_WORKSPACE/dist" && shasum -a 256 unsigned.ipa | tee unsigned.ipa.sha256 )
+
+          echo '--- IPA listing (first 40 entries) ---'
+          unzip -l "$GITHUB_WORKSPACE/dist/unsigned.ipa" | head -n 40
+
+          echo '--- Info.plist summary ---'
+          python3 - "$APP/Info.plist" <<'PY'
+          import plistlib
+          import sys
+
+          with open(sys.argv[1], 'rb') as fh:
+              info = plistlib.load(fh)
+
+          for key in (
+              'CFBundleIdentifier',
+              'CFBundleExecutable',
+              'CFBundleShortVersionString',
+              'CFBundleVersion',
+              'MinimumOSVersion',
+              'UIDeviceFamily',
+          ):
+              print('{}: {}'.format(key, info.get(key)))
+
+          if not info.get('CFBundleExecutable'):
+              sys.exit('CFBundleExecutable is missing from Info.plist')
+          PY
+
+          echo '--- Binary check ---'
+          BIN="$APP/$BIN_NAME"
+          file "$BIN"
+          lipo -archs "$BIN"
+          if ! lipo -archs "$BIN" | grep -qw arm64; then
+            echo "::error::Device binary is not arm64: $(lipo -archs "$BIN")"
+            exit 1
+          fi
+
+          echo '--- Signature state (informational; unsigned/adhoc is expected here) ---'
+          codesign -dv --verbose=2 "$APP" 2>&1 || echo 'No code signature (expected for an unsigned IPA)'
+
+          echo '--- Output files ---'
+          ls -la "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeRemote-unsigned-ipa-${{ github.run_number }}
+          path: |
+            dist/unsigned.ipa
+            dist/unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload xcodebuild log (only when a step failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish unsigned IPA to GitHub Release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="Unsigned IPA built by GitHub Actions from ${GITHUB_SHA}. This IPA is NOT signed: install it with Sideloadly (or AltStore/AltServer) using your own Apple ID. It contains no credentials."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/unsigned.ipa dist/unsigned.ipa.sha256 --clobber
+          else
+            gh release create "$TAG" dist/unsigned.ipa dist/unsigned.ipa.sha256 \
+              --title "NativeRemote ${TAG} (unsigned IPA)" \
+              --notes "$NOTES"
+          fi
