@@ -1,0 +1,72 @@
+# Codemagic fallback build for the iPad native client.
+# GitHub-hosted macOS runners were capacity-constrained (jobs cancelled after
+# 15 minutes without being acquired), so the same Xcode build is mirrored here.
+# This build is unsigned; sign + install the IPA with Sideloadly on Windows.
+
+workflows:
+  ios-unsigned:
+    name: Build unsigned IPA (NativeRemote)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        SCHEME_NAME: NativeRemote
+
+    scripts:
+      - name: Show toolchain
+        script: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen and generate the Xcode project
+        script: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate --spec project.yml
+          xcodebuild -list -project NativeRemote.xcodeproj
+
+      - name: Build for generic iOS device (unsigned)
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/build"
+          xcodebuild \
+            -project NativeRemote.xcodeproj \
+            -scheme NativeRemote \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/build/derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            build 2>&1 | tee "$CM_BUILD_DIR/build/xcodebuild.log"
+
+      - name: Package unsigned IPA and verify
+        script: |
+          set -euo pipefail
+          APP="$CM_BUILD_DIR/build/derived/Build/Products/Release-iphoneos/NativeRemote.app"
+          test -d "$APP"
+          rm -rf build/ipa-stage dist
+          mkdir -p build/ipa-stage/Payload dist
+          ditto "$APP" "build/ipa-stage/Payload/NativeRemote.app"
+          rm -rf "build/ipa-stage/Payload/NativeRemote.app/_CodeSignature"
+          rm -f "build/ipa-stage/Payload/NativeRemote.app/embedded.mobileprovision"
+          xattr -cr "build/ipa-stage/Payload" || true
+          chmod +x "build/ipa-stage/Payload/NativeRemote.app/NativeRemote"
+          ( cd build/ipa-stage && zip -qry "$CM_BUILD_DIR/dist/unsigned.ipa" Payload )
+          ( cd dist && shasum -a 256 unsigned.ipa | tee unsigned.ipa.sha256 )
+          unzip -l dist/unsigned.ipa | head -n 30
+          file "$APP/NativeRemote" || true
+          lipo -archs "$APP/NativeRemote" || true
+
+    artifacts:
+      - dist/unsigned.ipa
+      - dist/unsigned.ipa.sha256
+      - build/xcodebuild.log
