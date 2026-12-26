@@ -14,6 +14,10 @@ import CoreGraphics
 /// the main queue. Decoded pictures are dropped (not queued) when the display
 /// layer is not ready, so latency does not grow under load; the decoder keeps
 /// its reference chain and the next decoded picture can still be displayed.
+/// Input backpressure keeps at most one waiting access unit and one active
+/// decode worker. If decoding falls behind, queued/waiting delta frames are
+/// dropped and decoding resumes on the next keyframe (so no broken reference
+/// chain is fed to VideoToolbox and no closure backlog can build up).
 final class H264VideoPipeline {
     let displayLayer: AVSampleBufferDisplayLayer
 
@@ -29,6 +33,20 @@ final class H264VideoPipeline {
         label: "com.dsh.phonecontrol.native.video-pipeline",
         qos: .userInitiated
     )
+
+    private struct PendingAccessUnit {
+        let accessUnit: Data
+        let isKeyframe: Bool
+        let generation: UInt64
+    }
+
+    /// Shared by URLSession's callback queue (`submit`), the pipeline worker
+    /// (`drainAccessUnits`) and reset. Never hold this lock while decoding.
+    private let inputStateLock = NSLock()
+    private var pendingAccessUnit: PendingAccessUnit?
+    private var workerBusy = false
+    private var dropUntilKeyframe = false
+    private var accessUnitGeneration: UInt64 = 0
 
     // State owned by `queue`.
     private var decoderSession: VTDecompressionSession?
@@ -65,35 +83,152 @@ final class H264VideoPipeline {
     /// are ignored until a keyframe carrying (or following) SPS/PPS arrives.
     /// Call before starting a new HTTP stream generation.
     func reset() {
+        inputStateLock.lock()
+        accessUnitGeneration &+= 1
+        pendingAccessUnit = nil
+        dropUntilKeyframe = false
+        workerBusy = false
+        // Enqueue while still holding the lock, before a new-generation submit
+        // can enqueue its worker: decoder/format teardown always runs first.
         queue.async { [weak self] in
-            guard let self = self else { return }
-            self.invalidateDecoderLocked()
-            self.formatDescription = nil
-            self.sps = nil
-            self.pps = nil
-            self.frameIndex = 0
-            self.waitingForSync = true
-            self.reportedFatal = false
+            self?.resetOnQueue()
+        }
+        inputStateLock.unlock()
+    }
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                let layer = self.displayLayer
-                layer.flush()
-                layer.flushAndRemoveImage()
-                self.displayHasImage = false
-                self.displayReportedFailure = false
-                self.pendingDisplaySample = nil
+    /// Runs on the pipeline queue after all older queued work. Shared input
+    /// state was already cleared immediately in `reset()`.
+    private func resetOnQueue() {
+        invalidateDecoderLocked()
+        formatDescription = nil
+        sps = nil
+        pps = nil
+        frameIndex = 0
+        waitingForSync = true
+        reportedFatal = false
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let layer = self.displayLayer
+            layer.flush()
+            layer.flushAndRemoveImage()
+            self.displayHasImage = false
+            self.displayReportedFailure = false
+            self.pendingDisplaySample = nil
+        }
+    }
+
+    /// Submits one Annex-B access unit. Safe to call from any thread; only
+    /// small state under `inputStateLock` is touched here, never decoding.
+    ///
+    /// At most one access unit waits while one worker decodes. If a third
+    /// frame arrives while a waiting frame already exists, we are behind:
+    /// discard the waiting frame and the incoming delta, set
+    /// `dropUntilKeyframe`, and resume only on the next IDR keyframe. A
+    /// keyframe arriving while overloaded replaces the waiting slot.
+    func submit(accessUnit: Data, isKeyframe: Bool) {
+        var shouldStartWorker = false
+        var workerGeneration: UInt64 = 0
+
+        inputStateLock.lock()
+        let generation = accessUnitGeneration
+        if workerBusy {
+            if pendingAccessUnit != nil {
+                // Two buffered/active frames already in front of this one:
+                // drop the waiting frame and this delta, then skip to the
+                // next keyframe so the decoder reference chain stays valid.
+                if isKeyframe {
+                    pendingAccessUnit = PendingAccessUnit(
+                        accessUnit: accessUnit,
+                        isKeyframe: true,
+                        generation: generation
+                    )
+                    dropUntilKeyframe = false
+                } else {
+                    pendingAccessUnit = nil
+                    dropUntilKeyframe = true
+                }
+            } else if dropUntilKeyframe {
+                if isKeyframe {
+                    pendingAccessUnit = PendingAccessUnit(
+                        accessUnit: accessUnit,
+                        isKeyframe: true,
+                        generation: generation
+                    )
+                    dropUntilKeyframe = false
+                }
+            } else {
+                // Worker has one frame in flight and the slot is empty: keep
+                // exactly one newer frame waiting. This is normal buffering.
+                pendingAccessUnit = PendingAccessUnit(
+                    accessUnit: accessUnit,
+                    isKeyframe: isKeyframe,
+                    generation: generation
+                )
+            }
+        } else if dropUntilKeyframe {
+            if isKeyframe {
+                dropUntilKeyframe = false
+                pendingAccessUnit = PendingAccessUnit(
+                    accessUnit: accessUnit,
+                    isKeyframe: true,
+                    generation: generation
+                )
+                workerBusy = true
+                shouldStartWorker = true
+                workerGeneration = generation
+            }
+        } else {
+            pendingAccessUnit = PendingAccessUnit(
+                accessUnit: accessUnit,
+                isKeyframe: isKeyframe,
+                generation: generation
+            )
+            workerBusy = true
+            shouldStartWorker = true
+            workerGeneration = generation
+        }
+        inputStateLock.unlock()
+
+        if shouldStartWorker {
+            queue.async { [weak self] in
+                self?.drainAccessUnits(for: workerGeneration)
             }
         }
     }
 
-    /// Submits one Annex-B access unit. Safe to call from any thread; this
-    /// method only copies arguments into a closure and does no decoding itself.
-    func submit(accessUnit: Data, isKeyframe: Bool) {
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            autoreleasepool {
-                self.decodeLocked(accessUnit: accessUnit, isKeyframe: isKeyframe)
+    /// Single pipeline-queue worker. Drains the one waiting slot, decodes it
+    /// synchronously, then checks the slot again. A reset changes the
+    /// generation; any old worker exits without touching the new generation's
+    /// `workerBusy` flag or pending frame.
+    private func drainAccessUnits(for generation: UInt64) {
+        while true {
+            var next: PendingAccessUnit?
+
+            inputStateLock.lock()
+            if generation != accessUnitGeneration {
+                inputStateLock.unlock()
+                return
+            }
+            if let queued = pendingAccessUnit, queued.generation == generation {
+                next = queued
+                pendingAccessUnit = nil
+            } else {
+                // No more work for this generation. Setting busy=false under
+                // the same lock as submit prevents a lost wake-up/race.
+                workerBusy = false
+                inputStateLock.unlock()
+                return
+            }
+            inputStateLock.unlock()
+
+            if let next = next {
+                autoreleasepool {
+                    self.decodeLocked(
+                        accessUnit: next.accessUnit,
+                        isKeyframe: next.isKeyframe
+                    )
+                }
             }
         }
     }

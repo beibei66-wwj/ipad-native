@@ -8,11 +8,11 @@ Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=<max|ultra|
 > **验证状态（如实说明）**
 >
 > **v1.0.0、v1.1.0** 已由主会话在 Codemagic 编译并在 iPad 上使用（据主会话反馈）；
-> v1.1.1 已交付构建。当前 **v1.1.2（视频画质切换）新增代码尚未在 Mac/Xcode 上实际
-> 编译**：本机仍是 Windows，没有 Swift/Xcode。已做静态检查：`project.yml` YAML、
-> `Info.plist` XML/plist、全部 `.swift` 的 tree-sitter 语法解析（0 个 syntax error），
-> 以及协议核对。**v1.1.2 第一次编译请按下面“最可能编译不过的点”和末尾的风险清单
-> 看日志**，并回到本文档更新验证状态。
+> v1.1.1–v1.1.3 也已交付构建。当前 **v1.1.4（H.264 解码输入背压修复）新增代码
+> 尚未在 Mac/Xcode 上实际编译**：本机仍是 Windows，没有 Swift/Xcode。已做静态检查：
+> `project.yml` YAML、`Info.plist` XML/plist、全部 `.swift` 的 tree-sitter 语法解析
+> （0 个 syntax error），以及协议核对。**v1.1.4 第一次编译请按下面风险清单看日志**，
+> 并回到本文档更新验证状态。
 
 没有 Mac 的 GitHub Actions 构建、下载 unsigned IPA、Windows Sideloadly 签名安装
 流程写在同目录的 [BUILD-WITHOUT-MAC.md](BUILD-WITHOUT-MAC.md)。电脑端线格式与认证
@@ -165,6 +165,47 @@ v1.1.2 再将画质档位改为可选（默认仍是 max）。
 - **注意**：实测 1440p60 的 ffmpeg 约 1.8–1.9 核；如果电脑上同时有手机网页的
   `/api/h264` 与原生 App 的 `/api/h264`（甚至分别 max/ultra），服务端会同时开两个
   H.264 编码器。玩游戏前先关掉手机网页那一路；原生 App 切换档位本身只保留一条流。
+
+### v1.1.4 / build 6（1440p 解码输入背压，延迟有界）
+
+**问题**：`H264StreamClient.onAccessUnit` 每次调用 `pipeline.submit`，v1.1.3 及以前
+`submit` 对每个 AU 直接 `queue.async { decodeLocked(...) }`。`decodeLocked` 里的
+`VTDecompressionSessionDecodeFrame` 是同步的；A10 解 1440p60 跟不上时，serial
+queue 上排满闭包，延迟越积越大（USB 也 3–4 秒）。显示端的“只留最新
+`pendingDisplaySample`”救不了解码输入队列。
+
+**v1.1.4 修复**（只改 `NativeRemote/Video/H264VideoPipeline.swift`）：
+- 新增 `inputStateLock = NSLock()` + 仅受它保护的小状态：
+  `pendingAccessUnit: PendingAccessUnit?`（最多 1 个等待）、`workerBusy`、
+  `dropUntilKeyframe`、`accessUnitGeneration: UInt64`。锁内不做任何解码/解析。
+- `submit(accessUnit:isKeyframe:)`：
+  - `workerBusy == false`、没有 drop 状态：把 AU 放入唯一 pending 槽，置 busy，
+    只 `queue.async` 一个 drain worker（正常不忙时仍逐帧按序解码，不新增延迟）。
+  - busy 且 pending 为空、不在 drop：只保留当前这一个新的等待 AU（1 个在解 + 1 个
+    在等，内存有界）。
+  - **busy 且 pending 已有帧（真正落后）**：新到的是非关键帧 → 丢弃等待帧和新帧，
+    `dropUntilKeyframe = true`；新到的是关键帧 → 直接用新关键帧替换 pending，
+    清 drop。
+  - `dropUntilKeyframe == true`：非关键帧全部丢弃；下一个关键帧（GOP=6，约 100 ms）
+    才放进 pending 并继续解码。绝不只丢 P 帧硬解而破坏参考链。
+  - 后续若再次在 pending 已有帧时 overload，重复上述规则。
+- `drainAccessUnits(for: generation)`：pipeline serial queue 上的**单个** worker，
+  循环 { 锁内取 pending（没有则 `workerBusy=false` 并退出）→ 锁外
+  `autoreleasepool { decodeLocked(...) }` → 再取 }。同一时刻最多一个 worker；
+  不再给每个 AU 在 queue 上排闭包。
+- `reset()`：**立即在锁内** `accessUnitGeneration += 1`、清 pending、清
+  `dropUntilKeyframe`、`workerBusy=false`，并在持锁时 `queue.async` 新的
+  `resetOnQueue()`（保证它先于新一代 submit 所排的 worker 入队）。旧 worker 在
+  下一轮锁内检查 generation 不匹配即退出，不会取走新流的帧，也不会把新一代的
+  `workerBusy` 改错。`resetOnQueue()` 在 queue 上做原来的 decoder invalidate /
+  format/SPS/PPS 清理、main queue flush display。
+- `deinit` 仍只做 `decoderSession` invalidate；worker 闭包均 `[weak self]`，
+  正在执行的 worker 只在自己方法栈期间持有 self；pending 槽由 reset/worker 清空，
+  不持有旧流闭包。
+- 预期行为：1080p 正常时路径与旧版相同；1440p 跟不上时输入队列最多 1 个待解码 AU，
+  通过丢弃到下一个关键帧把端到端延迟封顶（可能掉帧，但不再积压 3–4 秒）。
+
+**版本**：`MARKETING_VERSION = 1.1.4`、`CURRENT_PROJECT_VERSION = 6`。
 
 ---
 
@@ -527,11 +568,30 @@ URLSessionDataDelegate (串行 queue)
   AUD 尾部零与 60 种任意切包位置（**只是算法镜像测试，不是 Swift 运行结果**）。
 
 **v1.0.0 与 v1.1.0 已通过 Codemagic macOS xcodebuild 并上 iPad 使用（据主会话反馈）**；
-v1.1.1 已交付构建。**v1.1.2 尚未**执行 `xcodegen generate`、`xcodebuild build`、
-链接、代码签名或真机实测（视频画质切换与 1440p A10 硬解都还没有在真机验证）。
+v1.1.1–v1.1.3 已交付构建。**v1.1.4 尚未**执行 `xcodegen generate`、`xcodebuild build`、
+链接、代码签名或真机实测（解码输入背压的 1440p 实际延迟/丢帧观感尚未验证）。
 
 如有 Mac 或第一次跑 GitHub Actions，请先完成真实编译，把错误/警告和真机结果补充到
 本节；如果编译器提示与上面的“最可能编译不过”一致，改完请保留一条变更记录。
+
+### v1.1.4 编译风险（只改 `H264VideoPipeline.swift`）
+
+1. **NSLock / struct 初始化**：`PendingAccessUnit` 三个成员按 `accessUnit/isKeyframe/generation`
+   顺序传入；`inputStateLock.lock()/unlock()` 成对，锁内没有 decode。若 Swift 6 并发
+   （虽然本工程 `SWIFT_STRICT_CONCURRENCY=minimal`、Swift 5 模式）报捕获/隔离错误，
+   可把共享状态封装进一个 `@unchecked Sendable` 的小盒子类，但不要改变“锁内不 decode”。
+2. **`reset()` 持锁时 `queue.async`**：这是刻意的入队顺序保证（reset 的 teardown 必须
+   先于新一代 worker）；`resetOnQueue()` 不获取 `inputStateLock`，所以不会死锁。
+   若 Xcode 静态检查提示在锁内捕获 `self`，可改为在锁内计算并捕获 `[weak self]` 的
+   独立 block 变量后再入队；不要先解锁再入队（会丢失代际屏障）。
+3. **worker 释放/gen 比较**：`drainAccessUnits(for:)` 里 `generation != accessUnitGeneration`
+   是正常 path；旧 worker 必须直接 return，不能把新一代的 `workerBusy` 置 false。
+   若逻辑 review 发现问题，先看这一分支。
+4. **`reset()` 与 model 顺序**：model 仍先 `streamClient.stop()`（同步），再
+   `pipeline.reset()`；旧网络回调已停，reset 的即时代际 bump 让旧 worker 退出。
+   新流 submit 由 `connectNow` 后面的 `streamClient.start` 发起，两者不会乱序。
+5. 只改了 `H264VideoPipeline.swift`、`project.yml`、`README.md`；未动
+   `H264StreamClient` 拆包/视频格式。若 Xcode 报其它文件错误，应不是本次引入。
 
 ### v1.1.2 编译风险（本次改动很小）
 
