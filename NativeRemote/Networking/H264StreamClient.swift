@@ -6,7 +6,7 @@ private struct StreamServerErrorBody: Decodable {
     let code: String?
 }
 
-/// Reads the PC's long-lived `GET /api/h264?q=max` response and turns the
+/// Reads the PC's long-lived `GET /api/h264?q=<quality>` response and turns the
 /// length-prefixed Annex-B wire format into access units for the decoder.
 ///
 /// All mutable state is confined to `queue`. The URLSession delegate queue uses
@@ -59,10 +59,10 @@ final class H264StreamClient: NSObject, URLSessionDataDelegate {
 
     /// Synchronously replaces any previous stream. Call from a thread other
     /// than `queue` (the model calls it from the main thread).
-    func start(endpoint: RemoteEndpoint) {
+    func start(endpoint: RemoteEndpoint, quality: VideoQuality) {
         queue.sync {
             self.stopLocked()
-            self.beginLocked(endpoint: endpoint)
+            self.beginLocked(endpoint: endpoint, quality: quality)
         }
     }
 
@@ -77,12 +77,12 @@ final class H264StreamClient: NSObject, URLSessionDataDelegate {
 
     // MARK: - State confined to `queue`
 
-    private func beginLocked(endpoint: RemoteEndpoint) {
+    private func beginLocked(endpoint: RemoteEndpoint, quality: VideoQuality) {
         let timestamp = String(Int(Date().timeIntervalSince1970 * 1000))
         guard var request = endpoint.makeRequest(
             path: "/api/h264",
             queryItems: [
-                URLQueryItem(name: "q", value: "max"),
+                URLQueryItem(name: "q", value: quality.rawValue),
                 URLQueryItem(name: "t", value: timestamp)
             ],
             timeout: 3600

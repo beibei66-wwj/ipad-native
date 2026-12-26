@@ -45,6 +45,7 @@ final class RemoteSessionModel: ObservableObject {
 
     // MARK: Gesture / zoom state
     @Published private(set) var gestureMode: GestureMode
+    @Published private(set) var videoQuality: VideoQuality
     @Published private(set) var zoomScale: CGFloat = 1
     @Published private(set) var panOffset: CGSize = .zero
     @Published private(set) var zoomHUDText: String?
@@ -134,6 +135,9 @@ final class RemoteSessionModel: ObservableObject {
         self.gestureMode = GestureMode(
             rawValue: defaults.string(forKey: GestureMode.storageKey) ?? ""
         ) ?? .scroll
+        self.videoQuality = VideoQuality(
+            rawValue: defaults.string(forKey: VideoQuality.storageKey) ?? ""
+        ) ?? .standard
         self.gamepadAvailable = defaults.bool(forKey: RemoteSettingsKeys.gamepadAvailable)
 
         bindCallbacks()
@@ -328,6 +332,19 @@ final class RemoteSessionModel: ObservableObject {
         defaults.set(mode.rawValue, forKey: GestureMode.storageKey)
     }
 
+    /// Persists the chosen H.264 profile and reopens the video stream through
+    /// the normal connectNow restart path. Automatic retries and USB→Wi‑Fi
+    /// fallback also call connectNow, so they always keep this quality.
+    func setVideoQuality(_ quality: VideoQuality) {
+        guard quality != videoQuality else { return }
+        videoQuality = quality
+        defaults.set(quality.rawValue, forKey: VideoQuality.storageKey)
+        if isActive, endpoint != nil {
+            retryAttempt = 0
+            connectNow()
+        }
+    }
+
     // MARK: - Stream state machine
 
     private func connectNow() {
@@ -343,7 +360,7 @@ final class RemoteSessionModel: ObservableObject {
         pipeline.reset()
         inputQueue.configure(endpoint: endpoint)
         connectionState = .connecting
-        streamClient.start(endpoint: endpoint)
+        streamClient.start(endpoint: endpoint, quality: videoQuality)
         scheduleFirstFrameTimeout()
         restartStatusPolling()
 

@@ -1,17 +1,17 @@
 # NativeRemote · iPad 原生低延迟遥控客户端
 
 面向 **iPad 7（iPad7,11，A10 Fusion，60 Hz，iPadOS 17.7）** 的原生 Swift 客户端，用来替代
-Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=max` 返回的裸 H.264
+Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=<max|ultra|lite>` 返回的裸 H.264
 字节流直接交给 VideoToolbox 硬解，再用 `AVSampleBufferDisplayLayer` 立即显示；
 触屏手势则用 `POST /api/input` 发回电脑。
 
 > **验证状态（如实说明）**
 >
-> **v1.0.0、v1.1.0** 已由主会话在 Codemagic 编译并在 iPad 上使用（据主会话反馈）。
-> 当前 **v1.1.1（键盘重做 + 连发 + 手柄透传）新增代码尚未在 Mac/Xcode 上实际编译**：
-> 本机仍是 Windows，没有 Swift/Xcode。已做静态检查：`project.yml` YAML、`Info.plist`
-> XML/plist、全部 `.swift` 的 tree-sitter 语法解析（0 个 syntax error），以及协议
-> 核对。**v1.1.1 第一次编译请按下面“最可能编译不过的点”和末尾的 v1.1 风险清单
+> **v1.0.0、v1.1.0** 已由主会话在 Codemagic 编译并在 iPad 上使用（据主会话反馈）；
+> v1.1.1 已交付构建。当前 **v1.1.2（视频画质切换）新增代码尚未在 Mac/Xcode 上实际
+> 编译**：本机仍是 Windows，没有 Swift/Xcode。已做静态检查：`project.yml` YAML、
+> `Info.plist` XML/plist、全部 `.swift` 的 tree-sitter 语法解析（0 个 syntax error），
+> 以及协议核对。**v1.1.2 第一次编译请按下面“最可能编译不过的点”和末尾的风险清单
 > 看日志**，并回到本文档更新验证状态。
 
 没有 Mac 的 GitHub Actions 构建、下载 unsigned IPA、Windows Sideloadly 签名安装
@@ -22,8 +22,9 @@ Safari + MSE 的「掌上遥控」网页。它把电脑 `/api/h264?q=max` 返回
 
 ## 0. 第二版 v1.1.0 新增功能（A–K）
 
-v1.0 的视频链路（`H264StreamClient`/`H264VideoPipeline`）、固定 `q=max` 1080p60、
-配对方式和 `NSAllowsArbitraryLoads` 均保持不变；只在其上增加以下功能。
+v1.0 的视频链路（`H264StreamClient`/`H264VideoPipeline`）、默认 `max` 1080p60、
+配对方式和 `NSAllowsArbitraryLoads` 均保持不变；v1.1.0 在其上增加以下功能，
+v1.1.2 再将画质档位改为可选（默认仍是 max）。
 
 - **A 三种手势模式（默认「滚动」，持久化）**：
   - `滚动`：单指上下滑 = `scroll`（16 pt 累计一步、`delta` 正=滚轮向上、clamp ±30、
@@ -142,6 +143,29 @@ v1.0 的视频链路（`H264StreamClient`/`H264VideoPipeline`）、固定 `q=max
 
 版本号：`MARKETING_VERSION = 1.1.1`、`CURRENT_PROJECT_VERSION = 3`。
 
+### v1.1.2 / build 4（视频画质切换）
+
+- **三档画质**：设置页新增「视频画质」分段选择：
+  - `1080p 标准` → `GET /api/h264?q=max`（默认，持久化缺省值）；
+  - `1440p 超清` → `q=ultra`（2560×1440@60，服务端 SPS H.264 level 5.1）；
+  - `720p 流畅` → `q=lite`（1280×720@60）。
+  `high`（1600×900）没有放进原生 UI。选择保存在 `UserDefaults` key
+  `com.dsh.phonecontrol.native.videoQuality`（raw value 为 `max`/`ultra`/`lite`）。
+- **重开视频流**：`H264StreamClient.start(endpoint:quality:)` 新增 quality 参数，
+  只把 `/api/h264` 的 `q` 改为 `quality.rawValue`，其余 URL/认证/线格式不变。
+  Model 的 `setVideoQuality` 持久化后，若处于 active，会重置 `retryAttempt` 并调用
+  `connectNow()`：同步停止旧 `URLSession`/task，`pipeline.reset()` 清旧解码会话，
+  再以新 quality 开流；不会并存两条原生视频流。自动重连、手动 `retryNow`、
+  USB→Wi‑Fi 回退后的重连都走 `connectNow()`，始终读取当前 `videoQuality`。
+- **设置页提示**（footer 原文）：
+  “当前桌面源是 1920×1080；1440p 是插值放大，不会增加真实细节。1440p@60 的编码
+  CPU 负载约从 1 核涨到约 2 核。默认仍为 1080p 标准。切换画质会立即重开视频流；
+  自动重连与 Wi‑Fi 回退会保持当前选择。”
+- **版本**：`MARKETING_VERSION = 1.1.2`、`CURRENT_PROJECT_VERSION = 4`。
+- **注意**：实测 1440p60 的 ffmpeg 约 1.8–1.9 核；如果电脑上同时有手机网页的
+  `/api/h264` 与原生 App 的 `/api/h264`（甚至分别 max/ultra），服务端会同时开两个
+  H.264 编码器。玩游戏前先关掉手机网页那一路；原生 App 切换档位本身只保留一条流。
+
 ---
 
 ## 1. 已实现功能
@@ -177,8 +201,8 @@ v1.0 的视频链路（`H264StreamClient`/`H264VideoPipeline`）、固定 `q=max
 - **生命周期**：进后台释放输入、停 URLSession、flush 解码器/显示层；回前台重新
   开流。显示层设置了 `preventsDisplaySleepDuringVideoPlayback = true`。
 
-**没有实现（不在本次范围）**：画质档位切换（固定 `q=max`）、二维码扫描、App 图标
-资源、双指滑动滚动（可选未做）、手机麦克风/音频录制、本地文件预览。
+**没有实现（不在本次范围）**：二维码扫描、App 图标资源、双指滑动滚动（可选未做）、
+手机麦克风/音频录制、本地文件预览。
 
 ---
 
@@ -199,6 +223,7 @@ v1.0 的视频链路（`H264StreamClient`/`H264VideoPipeline`）、固定 `q=max
 | `NativeRemote/Video/H264VideoPipeline.swift` | SPS/PPS → format description；硬件 VT 解码；PTS/CMBlockBuffer/CMSampleBuffer；显示层背压与最新画面合并 |
 | `NativeRemote/Views/VideoSurfaceView.swift` | `UIViewControllerRepresentable`，把 pipeline 持有的那一个 `AVSampleBufferDisplayLayer` 铺到全屏，布局时只改 frame |
 | `NativeRemote/Models/GestureMode.swift` | v1.1 三手势模式枚举与持久化 key |
+| `NativeRemote/Models/VideoQuality.swift` | v1.1.2 H.264 画质档位（max/ultra/lite）枚举、标题与持久化 key |
 | `NativeRemote/Networking/RemoteControlClient.swift` | v1.1 `/api/status` 轮询、cursor、暂停/管理员输入状态与 `POST /api/input/elevate` |
 | `NativeRemote/Audio/SystemAudioStreamer.swift` | v1.1 `/api/audio` 下载、s16le→Float32、AVAudioEngine/PlayerNode 播放与重连 |
 | `NativeRemote/Networking/FileTransferService.swift` | v1.1 端口 8796 文件列表/下载/上传 |
@@ -456,11 +481,12 @@ URLSessionDataDelegate (串行 queue)
 ## 7. 运行时尚未验证的风险与排查
 
 - **硬件解码被拒**：`kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`
-  让 `max` 档（Baseline 4.2）以外的 SPS 直接失败。当前固定 `q=max`，
-  A10 理论上支持 1080p60 Baseline 4.2。如果真机显示“无法创建 VideoToolbox 硬件
-  H.264 解码会话”，先看电脑端是否真的在输出 SPS profile 66 / level 4.2（QSV 的
-  constraint flags 为 0x00，见 `PROTOCOL.md` §2.1）；可把该键暂时改成只
-  `EnableHardwareAcceleratedVideoDecoder: true` 做实验，但要接受可能软解、帧率下降。
+  让不支持的 SPS 直接失败。默认 `max`（1080p60 Baseline 4.2）是已在 A10 上使用过
+  的档位；v1.1.2 的 `ultra` 使用 2560×1440@60、H.264 level 5.1，**未在 iPad 7 A10
+  上验证硬解**。若选择 1440p 后出现“无法创建 VideoToolbox 硬件 H.264 解码会话”，
+  先切回 1080p；当前没有自动降级。`high`（Baseline 4.2）未提供。可把 Require 键
+  暂时改成只 `EnableHardwareAcceleratedVideoDecoder: true` 做实验，但要接受可能
+  软解、帧率下降。1440p 的源仍是 1920×1080 插值放大，不会增加真实细节。
 - **首次弹本地网络权限前就连接**：若用户拒绝权限，流会连接失败并进入重试；到
   iPad 设置 → 隐私与安全性 → 本地网络 里为本 App 打开即可。
 - **ATS**：已放开 `NSAllowsArbitraryLoads`；若系统仍提示明文被阻止，检查是否被
@@ -495,20 +521,36 @@ URLSessionDataDelegate (串行 queue)
   targets 仅 `NativeRemote`，schemes 仅 `NativeRemote`，deploymentTarget.iOS = 17.0。
 - 用 Python `plistlib` 读取 `Info.plist`：19 个 key，XML 合法；关键 ATS/本地网络/全屏
   值存在。
-- 用 `tree_sitter_swift` 解析 `NativeRemote/**/*.swift` 共 20 个文件（v1.1 后）：全部 0 个
+- 用 `tree_sitter_swift` 解析 `NativeRemote/**/*.swift` 共 21 个文件（v1.1.2 后）：全部 0 个
   `ERROR`/`missing` 节点（**仅证明语法树可解析，不等于类型检查通过**）。
 - 用 Python 逐行镜像 `AnnexBParser` 与 5 字节头拆包状态机，测试 3/4 字节起始码、
   AUD 尾部零与 60 种任意切包位置（**只是算法镜像测试，不是 Swift 运行结果**）。
 
 **v1.0.0 与 v1.1.0 已通过 Codemagic macOS xcodebuild 并上 iPad 使用（据主会话反馈）**；
-**v1.1.1 尚未**执行 `xcodegen generate`、`xcodebuild build`、链接、代码签名或真机
-实测（全键盘直发/连发、sticky 修饰、UITextField IME 流式、手柄透传都还没有在真机
-验证）。
+v1.1.1 已交付构建。**v1.1.2 尚未**执行 `xcodegen generate`、`xcodebuild build`、
+链接、代码签名或真机实测（视频画质切换与 1440p A10 硬解都还没有在真机验证）。
 
 如有 Mac 或第一次跑 GitHub Actions，请先完成真实编译，把错误/警告和真机结果补充到
 本节；如果编译器提示与上面的“最可能编译不过”一致，改完请保留一条变更记录。
 
-### v1.1.1 最可能需要 Xcode 修的点（未编译）
+### v1.1.2 编译风险（本次改动很小）
+
+1. `H264StreamClient.start(endpoint:quality:)` 签名已改；model 的唯一调用处已改为
+   `streamClient.start(endpoint: endpoint, quality: videoQuality)`。若 Xcode 报
+   missing argument，搜索是否还有旧 `start(endpoint:)` 调用。
+2. `VideoQuality` 枚举（`standard="max"`, `ultra`, `smooth="lite"`）与
+   `ForEach(VideoQuality.allCases)` + `.tag(quality)` 的分段 Picker；`VideoQuality`
+   未显式声明 `Hashable`，但无关联值的 String raw-value enum 自动满足 Hashable/Equatable。
+   若 Picker 选择不更新，检查 Binding `get/set` 是否被 SwiftUI 优化；可改 `@State` 草稿。
+3. `SettingsView` 新分段 Picker 标签较长，iPad Form 宽度下可能自动缩字/换行；纯视觉，
+   不影响编译。
+4. **运行时**：ultra=2560×1440@60 H.264 level 5.1 在 A10 上未实测；若
+   `VTDecompressionSessionCreate` 失败会反复重连，需手动切回 1080p。当前无自动降级。
+5. 切换画质会调用 `connectNow()`，因此会同时重启状态轮询和（若已开启）音频流；
+   原视频 task 在 `connectNow` 开头被 `streamClient.stop()` 同步停止并由
+   `pipeline.reset()` 清解码器，不会并存两条原生视频流。
+
+### v1.1.1 仍保留的编译风险（未变代码）
 
 1. **`KeyboardPanelView.swift` 新增 UIKit 类与闭包/状态**：`KeyboardKeyUIView` 的
    `Timer` 闭包、`makeRepeat` 返回可选 closure、`makeRepeat: { self.makeRepeatAction(for:) }`

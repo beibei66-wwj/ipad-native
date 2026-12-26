@@ -83,6 +83,40 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker(
+                        "视频画质",
+                        selection: Binding(
+                            get: { model.videoQuality },
+                            set: { model.setVideoQuality($0) }
+                        )
+                    ) {
+                        ForEach(VideoQuality.allCases) { quality in
+                            Text(quality.title)
+                                .tag(quality)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text(model.videoQuality.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("视频画质")
+                } footer: {
+                    Text(
+                        """
+                        当前桌面源是 1920×1080；1440p 是插值放大，不会增加真实细节。
+                        1440p@60 的编码 CPU 负载约从 1 核涨到约 2 核。默认仍为 1080p 标准。
+                        切换画质会立即重开视频流；自动重连与 Wi‑Fi 回退会保持当前选择。
+                        """
+                    )
+                }
+
+                Section {
                     Toggle(
                         "显示手柄按钮",
                         isOn: Binding(
