@@ -90,6 +90,7 @@ final class H264StreamClient: NSObject, URLSessionDataDelegate {
             reportFailureLocked("服务器地址无效，无法建立视频请求。", isAuth: false)
             return
         }
+        request.setValue("1", forHTTPHeaderField: "x-phone-control-native")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         request.networkServiceType = .video
